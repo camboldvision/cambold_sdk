@@ -173,7 +173,7 @@ void Scene::map_delta(const svio::MapDelta &d)
             if (map_points_ - old + d.total > svio::map_display_point_limit ||
                 (previous == map_nodes_.end() && map_nodes_.size() >= svio::map_display_node_limit))
             {
-                state_["map_sync_error"] = "地图预览达到内存上限，点云同步已暂停；板端建图继续运行";
+                state_["map_sync_error"] = "Map preview reached its memory limit. Point cloud synchronization is paused; on-board mapping continues.";
                 log_locked(state_["map_sync_error"]);
                 map_assembly_.reset();
                 feedback("pause");

@@ -85,7 +85,7 @@ endif()
 install(DIRECTORY src/slam/protocol/include/ third_party/nlohmann_json/include/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cambold/detail)
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-install(FILES README.md LICENSE THIRD_PARTY.md DESTINATION ${CMAKE_INSTALL_DATADIR}/cambold-sdk)
+install(FILES README.md README.en.md LICENSE THIRD_PARTY.md DESTINATION ${CMAKE_INSTALL_DATADIR}/cambold-sdk)
 install(FILES third_party/nlohmann_json/LICENSE.MIT
     DESTINATION ${CMAKE_INSTALL_DATADIR}/cambold-sdk/licenses RENAME nlohmann-json-LICENSE)
 include(CMakePackageConfigHelpers)

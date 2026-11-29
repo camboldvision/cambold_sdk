@@ -1,5 +1,7 @@
 # CamBold SDK
 
+**简体中文** | [English](README.en.md)
+
 CamBold SDK 为电脑端和相机板端提供同一套 C API。应用包含 `cb_sdk.h`，链接
 `CamBold::SDK`，即可控制相机并获取 JPEG、IMU、同帧视差与颜色、SLAM 位姿和地图。
 公开接口使用 `cb_*` 前缀，常量使用 `CB_*` 前缀。
@@ -26,7 +28,7 @@ SDK 实现使用 C11/C++17；公开头文件可由 C 或 C++ 编译器包含。C
 ```cmake
 cmake_minimum_required(VERSION 3.16)
 project(my_camera_app LANGUAGES C CXX)
-set(CB_SDK_BACKEND USB CACHE STRING "") # 板端使用 LOCAL
+set(CB_SDK_BACKEND USB CACHE STRING "") # Use LOCAL on the camera.
 add_subdirectory(path/to/cambold_sdk sdk)
 add_executable(my_camera_app main.c)
 target_link_libraries(my_camera_app PRIVATE CamBold::SDK)
