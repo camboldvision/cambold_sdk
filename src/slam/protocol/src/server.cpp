@@ -12,6 +12,12 @@ namespace svio
 {
 namespace
 {
+constexpr unsigned stream_max_hz(std::uint16_t id)
+{
+    // The board controls stream limits. Preview naturally follows processed
+    // frames and must not be throttled below the selected camera frame rate.
+    return id == 3 ? 10 : id == 9 ? 2 : pose_max_hz;
+}
 Frame binary_frame(std::uint16_t type, Bytes payload, std::uint64_t timestamp)
 {
     Frame f;
@@ -85,6 +91,8 @@ void Server::clear_session()
     nonce_.clear();
     control_.clear();
     data_.clear();
+    pending_image_.clear();
+    image_started_ = false;
     imu_.clear();
     subscriptions_.clear();
     last_status_ = 0;
@@ -159,6 +167,13 @@ void Server::queue_data(std::uint16_t stream, std::deque<Frame> frames)
         for (auto &frame : frames)
             queue.push_back(std::move(frame));
     }
+    else if (stream == 7 && image_started_)
+    {
+        // Replacing queue here would discard the tail of a JPEG whose first
+        // fragment is already in transit. Coalesce only whole pending images.
+        dropped_ += pending_image_.size();
+        pending_image_ = std::move(frames);
+    }
     else
     {
         dropped_ += queue.size();
@@ -204,6 +219,8 @@ void Server::run(std::uint64_t id, std::uint32_t epoch, const std::string &reaso
     run_active_ = true;
     map_session_visible_ = session_ != 0;
     data_.clear();
+    pending_image_.clear();
+    image_started_ = false;
     imu_.clear();
     map_.reset();
     reset_map_sync();
@@ -400,6 +417,8 @@ void Server::receive(const Frame &f)
             subscriptions_ = std::move(replacement);
             budget_ = budget;
             data_.clear();
+            pending_image_.clear();
+            image_started_ = false;
             imu_.clear();
             if (map_subscription_changed)
                 reset_map_sync();
@@ -568,6 +587,12 @@ std::optional<Frame> Server::next_frame()
         tokens_ -= size;
         auto result = std::move(f);
         it->second.pop_front();
+        if (id == 7)
+        {
+            image_started_ = !it->second.empty();
+            if (!image_started_)
+                it->second.swap(pending_image_);
+        }
         if (it->second.empty())
             data_.erase(it);
         control_burst_ = 0;
@@ -762,7 +787,9 @@ void Server::image(ImagePart image, std::uint64_t timestamp)
     if (image.camera != 0 || !allowed(id, timestamp) || image.data.empty() ||
         image.data.size() > 262144)
         return;
-    const auto per = std::min<std::size_t>(2048, payload_limit_ - 60);
+    // Use the negotiated payload rather than splitting every JPEG into 2 KiB
+    // pieces. Pose/IMU priority is still reconsidered at every fragment.
+    const auto per = payload_limit_ - 60;
     auto c = context(id);
     std::deque<Frame> frames;
     for (std::size_t i = 0; i < image.data.size(); i += per)

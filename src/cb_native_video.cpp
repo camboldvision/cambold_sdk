@@ -4,6 +4,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <chrono>
+#include <cstdlib>
 #include <cstdio>
 #include <cwctype>
 #include <memory>
@@ -81,6 +84,58 @@ bool is_target_device(IMFAttributes *device)
     return hardware_id == identity ||
            hardware_id.compare(0, identity.size() + 1, identity + L"&") == 0;
 }
+
+// Media Foundation owns the callback after creation. It references only this
+// mailbox, never the session or the application's frame callback.
+struct MfSampleMailbox
+{
+    std::mutex mutex;
+    std::condition_variable ready;
+    bool stopped = false, completed = false;
+    HRESULT status = S_OK;
+    DWORD flags = 0;
+    IMFSample *sample = nullptr;
+    ~MfSampleMailbox() { if (sample) sample->Release(); }
+};
+
+class MfReaderCallback final : public IMFSourceReaderCallback
+{
+    std::atomic<ULONG> references_{1};
+    std::shared_ptr<MfSampleMailbox> mailbox_;
+  public:
+    explicit MfReaderCallback(std::shared_ptr<MfSampleMailbox> mailbox) : mailbox_(std::move(mailbox)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **object) override
+    {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (iid != IID_IUnknown && iid != __uuidof(IMFSourceReaderCallback)) return E_NOINTERFACE;
+        *object = static_cast<IMFSourceReaderCallback *>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const auto remaining = --references_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status, DWORD, DWORD flags, LONGLONG, IMFSample *sample) override
+    {
+        std::lock_guard<std::mutex> lock(mailbox_->mutex);
+        if (mailbox_->stopped) return S_OK;
+        if (mailbox_->sample) mailbox_->sample->Release();
+        mailbox_->sample = sample;
+        if (sample) sample->AddRef();
+        mailbox_->status = status;
+        mailbox_->flags = flags;
+        mailbox_->completed = true;
+        mailbox_->ready.notify_one();
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE OnFlush(DWORD) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnEvent(DWORD, IMFMediaEvent *) override { return S_OK; }
+};
 
 struct NativeVideoMode
 {
@@ -251,13 +306,15 @@ struct CbVideoSession::Impl
 #endif
 #else
     IMFSourceReader *reader = nullptr;
+    std::shared_ptr<MfSampleMailbox> mailbox;
     std::thread capture_thread;
     std::atomic<bool> stop_requested{false};
     bool com_initialized = false;
     bool mf_initialized = false;
 #endif
-    bool streaming = false;
+    std::atomic<bool> streaming{false};
     mutable std::mutex mutex;
+    std::mutex lifecycle_mutex;
 
 #ifndef _WIN32
     void close_uvc_locked()
@@ -324,12 +381,21 @@ struct CbVideoSession::Impl
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         while (!stop_requested.load(std::memory_order_acquire))
         {
-            DWORD stream_index = 0;
             DWORD flags = 0;
-            LONGLONG timestamp = 0;
             IMFSample *sample = nullptr;
-            const HRESULT result = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
-                                                      &stream_index, &flags, &timestamp, &sample);
+            HRESULT result = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                                                nullptr, nullptr, nullptr, nullptr);
+            if (FAILED(result)) break;
+            {
+                std::unique_lock<std::mutex> lock(mailbox->mutex);
+                mailbox->ready.wait(lock, [this] { return mailbox->stopped || mailbox->completed; });
+                if (mailbox->stopped) break;
+                sample = mailbox->sample;
+                mailbox->sample = nullptr;
+                result = mailbox->status;
+                flags = mailbox->flags;
+                mailbox->completed = false;
+            }
             if (sample)
             {
                 IMFMediaBuffer *buffer = nullptr;
@@ -338,17 +404,16 @@ struct CbVideoSession::Impl
                     BYTE *data = nullptr;
                     DWORD max_length = 0;
                     DWORD current_length = 0;
-                    if (SUCCEEDED(buffer->Lock(&data, &max_length, &current_length)) && data &&
-                        current_length > 0)
+                    if (SUCCEEDED(buffer->Lock(&data, &max_length, &current_length)))
                     {
-                        CbVideoSession::Frame output;
-                        output.jpeg.assign(data, data + current_length);
-                        output.width = kWidth;
-                        output.height = kHeight;
-                        output.sequence = 0;
-                        cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
-                        if (callback)
-                            callback(std::move(output));
+                        if (data && current_length > 0 && !stop_requested.load()) {
+                            CbVideoSession::Frame output;
+                            output.jpeg.assign(data, data + current_length);
+                            output.width = kWidth;
+                            output.height = kHeight;
+                            cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
+                            if (callback) callback(std::move(output));
+                        }
                         buffer->Unlock();
                     }
                     buffer->Release();
@@ -358,6 +423,7 @@ struct CbVideoSession::Impl
             if (FAILED(result) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
                 break;
         }
+        streaming = false;
         CoUninitialize();
     }
 
@@ -439,6 +505,11 @@ struct CbVideoSession::Impl
             result = MFCreateAttributes(&reader_attributes, 1);
         if (SUCCEEDED(result))
             result = reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
+        mailbox = std::make_shared<MfSampleMailbox>();
+        auto *reader_callback = new MfReaderCallback(mailbox);
+        if (SUCCEEDED(result))
+            result = reader_attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, reader_callback);
+        reader_callback->Release();
         if (SUCCEEDED(result))
             result = MFCreateSourceReaderFromMediaSource(source, reader_attributes, &reader);
         if (reader_attributes)
@@ -481,14 +552,19 @@ struct CbVideoSession::Impl
             return false;
         }
         stop_requested.store(false, std::memory_order_release);
-        capture_thread = std::thread(&Impl::capture_loop, this);
         streaming = true;
+        capture_thread = std::thread(&Impl::capture_loop, this);
         return true;
     }
 #endif
 
     bool start(std::string *error)
     {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
+#ifdef _WIN32
+        // A stream can end on its own (unplug/error). Reap it before reopening.
+        if (!streaming && reader) stop_impl();
+#endif
         std::lock_guard<std::mutex> lock(mutex);
         if (streaming)
             return true;
@@ -590,26 +666,49 @@ struct CbVideoSession::Impl
 
     void stop()
     {
+        std::lock_guard<std::mutex> lifecycle(lifecycle_mutex);
+        stop_impl();
+    }
+
+    void stop_impl()
+    {
 #ifdef _WIN32
+        const auto before = std::chrono::steady_clock::now();
+        auto trace = [&](const char *stage) {
+            if (std::getenv("CB_VIDEO_DIAGNOSTICS"))
+                std::fprintf(stderr, "UVC_STOP %s %.3f ms\n", stage,
+                    std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-before).count());
+        };
         std::thread thread;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (!streaming && !reader)
                 return;
             stop_requested.store(true, std::memory_order_release);
-            if (reader)
-                reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+            if (mailbox) {
+                std::lock_guard<std::mutex> sample_lock(mailbox->mutex);
+                mailbox->stopped = true;
+                mailbox->ready.notify_one();
+            }
             thread = std::move(capture_thread);
             streaming = false;
         }
         if (thread.joinable())
             thread.join();
+        trace("join");
+        // Joining is independent of frame arrival. Camera-driver teardown
+        // runs on the control owner, outside the application's UI state lock.
+        if (reader) reader->Flush(MF_SOURCE_READER_FIRST_VIDEO_STREAM);
+        trace("flush");
         std::lock_guard<std::mutex> lock(mutex);
         if (reader)
             reader->Release();
+        trace("release");
         reader = nullptr;
+        mailbox.reset();
         if (mf_initialized)
             MFShutdown();
+        trace("shutdown");
         mf_initialized = false;
         if (com_initialized)
             CoUninitialize();
@@ -642,6 +741,5 @@ void CbVideoSession::stop()
 }
 bool CbVideoSession::running() const
 {
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->streaming;
+    return impl_->streaming.load();
 }

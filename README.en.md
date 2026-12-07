@@ -118,6 +118,7 @@ applications using the camera first. See the
 | JPEG | `cb_video_open/start/stop/close`, `cb_video_frame` callback |
 | IMU | `cb_set_imu_output`, `CB_EVENT_IMU_BATCH`, `cb_decode_imu_batch` |
 | Depth and color | `cb_set_disparity_enabled`, `cb_get_disparity` |
+| Disparity filtering | `cb_set_disparity_filter_enabled`; query `CB_STEREO_FILTER_SUPPORTED/ENABLED` in stereo status |
 | Projection and 3D coordinates | `cb_set_disparity_config_ex`, `cb_disparity_to_point` |
 | SLAM | `cb_slam_start/stop`, `cb_slam_set_processing`, `cb_slam_set_elevator`, `cb_slam_get_pose`, `cb_slam_poll_json` |
 | Calibration | `cb_calibration_command`, `cb_get_calibration_status`, `cb_get_calibration_preview`, `cb_request_calibration_report` |
@@ -129,6 +130,11 @@ retain the source image timestamp, rather than inference-completion or host-arri
 time. Disparity contains FP16 bit patterns; color is RGB565. `cb_get_disparity`
 atomically copies both planes from one frame. Use `cb_disparity_to_point` for both
 perspective and cylindrical projections.
+
+Disparity visibility filtering can be switched during inference. It removes
+pixels outside the right view and occluded regions. The switch is stored only
+in camera RAM, defaults to enabled after restart, and never writes EEPROM.
+Disabling and re-enabling the depth preview preserves its current value.
 
 After initialization, poses update at the 200 Hz IMU rate. Both backends subscribe
 at 200 Hz by default. `cb_slam_get_pose()` returns the latest valid pose. Applications
@@ -262,3 +268,9 @@ IPC components, outside the public SDK's stable API.
 First-party CamBold SDK code is licensed under the [Apache License 2.0](LICENSE),
 copyright CamBold contributors. Third-party components retain their own licenses
 and copyright notices; see [THIRD_PARTY.md](THIRD_PARTY.md).
+
+### Device capabilities and dynamic buffers
+
+The board advertises and validates resolutions, frame rates and modes. The SDK has no device resolution caps or frame-rate whitelist. Read `mode_count` with `cb_decode_stereo_status()`, then decode caller-owned mode storage with `cb_decode_stereo_modes()`. Use `cb_decode_frame_rates()` for the rate list. A null output pointer queries the required count and returns `-ENOSPC`. Allocate disparity planes using the dimensions returned by `cb_get_disparity()`.
+
+This update removes the fixed `cb_stereo_status.modes` and `cb_device_config.frame_rates` arrays. Rebuild client applications against the updated API; see `examples/camera.c` and Wiki chapter 2.

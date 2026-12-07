@@ -26,6 +26,9 @@ class CbTransport
 
     bool is_open() const
     {
+#ifdef _WIN32
+        if (winusb_handle_) return true;
+#endif
         return handle_ != nullptr || local_fd_ >= 0;
     }
     const std::string &name() const
@@ -60,6 +63,8 @@ class CbTransport
     std::shared_ptr<CbMacUsbCapture> macos_capture_;
 #endif
 #ifdef _WIN32
+    struct WinUsbRead;
+    std::shared_ptr<WinUsbRead> winusb_read_;
     void *winusb_file_ = nullptr;
     void *winusb_handle_ = nullptr;
 #endif

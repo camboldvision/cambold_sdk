@@ -3,6 +3,7 @@
 #include "cb_sdk.h"
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
@@ -11,6 +12,8 @@
 #endif
 
 static volatile sig_atomic_t running = 1;
+static _Atomic uint64_t shutdown_request = 0;
+static _Atomic int shutdown_complete = 0;
 static void interrupt(int signal_number)
 {
     (void)signal_number;
@@ -34,9 +37,30 @@ static void on_event(const cb_event *event, void *user)
         if (cb_decode_device_config(event->payload, event->payload_size, &config) == 0)
         {
             printf("Frame rate: %u; options:", config.frame_rate);
-            for (uint32_t i = 0; i < config.frame_rate_count; ++i)
-                printf(" %u", config.frame_rates[i]);
+            if (config.frame_rate_count > SIZE_MAX / sizeof(uint32_t)) break;
+            uint32_t *rates = (uint32_t *)malloc((size_t)config.frame_rate_count * sizeof(uint32_t));
+            size_t count = config.frame_rate_count;
+            if (!cb_decode_frame_rates(event->payload, event->payload_size, rates, &count))
+                for (size_t i = 0; i < count; ++i)
+                    printf(" %u", rates[i]);
+            free(rates);
             putchar('\n');
+        }
+        break;
+    }
+    case CB_EVENT_STEREO_STATUS:
+    {
+        cb_stereo_status status;
+        if (!cb_decode_stereo_status(event->payload, event->payload_size, &status))
+        {
+            size_t count = status.mode_count;
+            if (count > SIZE_MAX / sizeof(cb_stereo_mode)) break;
+            cb_stereo_mode *modes = (cb_stereo_mode *)malloc(count * sizeof(cb_stereo_mode));
+            if (!cb_decode_stereo_modes(event->payload, event->payload_size, modes, &count))
+                for (size_t i = 0; i < count; ++i)
+                    printf("Stereo mode %u: %ux%u, max %u fps, range %.1f px\n", modes[i].id,
+                           modes[i].width, modes[i].height, modes[i].max_fps, status.maximum_disparity);
+            free(modes);
         }
         break;
     }
@@ -50,6 +74,8 @@ static void on_event(const cb_event *event, void *user)
         break;
     }
     case CB_EVENT_RESULT:
+        if (event->request_id == atomic_load(&shutdown_request))
+            atomic_store(&shutdown_complete, 1);
         if (event->result)
             fprintf(stderr, "Request %llu: %d %s\n", (unsigned long long)event->request_id,
                     event->result, event->text ? event->text : "");
@@ -60,6 +86,20 @@ static void on_event(const cb_event *event, void *user)
     default:
         break;
     }
+}
+
+static double monotonic_seconds(void)
+{
+#ifdef _WIN32
+    LARGE_INTEGER frequency, counter;
+    QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&counter);
+    return (double)counter.QuadPart / (double)frequency.QuadPart;
+#else
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec * 1e-9;
+#endif
 }
 
 static void on_video(const cb_video_frame *frame, void *user)
@@ -89,6 +129,11 @@ int main(int argc, char **argv)
     int initialized = 0;
     uint64_t last_depth_id = 0;
     cb_video_t *stream = NULL;
+    uint16_t *disparity = NULL, *rgb = NULL;
+    size_t depth_capacity = 0;
+    unsigned depth_count = 0;
+    uint64_t first_depth_timestamp = 0, final_depth_timestamp = 0;
+    double first_depth_received = 0, final_depth_received = 0;
     while (running && (!duration || (unsigned)(time(NULL) - start) < duration))
     {
         if (cb_connected(camera) && !initialized)
@@ -121,12 +166,36 @@ int main(int argc, char **argv)
         if (depth)
         {
             cb_disparity info;
-            static uint16_t disparity[CB_MAX_DISPARITY_WIDTH * CB_MAX_DISPARITY_HEIGHT];
-            static uint16_t rgb[CB_MAX_DISPARITY_WIDTH * CB_MAX_DISPARITY_HEIGHT];
-            if (!cb_get_disparity(camera, last_depth_id, &info, disparity, sizeof(disparity) / 2, rgb,
-                                  sizeof(rgb) / 2))
+            int result = cb_get_disparity(camera, last_depth_id, &info, disparity, depth_capacity,
+                                          rgb, depth_capacity);
+            if (result == -ENOSPC)
+            {
+                if (!info.height || info.width > SIZE_MAX / sizeof(uint16_t) / info.height)
+                    break;
+                const size_t needed = (size_t)info.width * info.height;
+                uint16_t *new_disparity = (uint16_t *)malloc(needed * sizeof(uint16_t));
+                uint16_t *new_rgb = (uint16_t *)malloc(needed * sizeof(uint16_t));
+                if (!new_disparity || !new_rgb)
+                {
+                    free(new_disparity); free(new_rgb);
+                    break;
+                }
+                free(disparity); free(rgb);
+                disparity = new_disparity; rgb = new_rgb; depth_capacity = needed;
+                result = cb_get_disparity(camera, last_depth_id, &info, disparity, depth_capacity,
+                                          rgb, depth_capacity);
+            }
+            if (!result)
             {
                 last_depth_id = info.frame_id;
+                const double received = monotonic_seconds();
+                if (!depth_count) {
+                    first_depth_timestamp = info.timestamp_monotonic_ns;
+                    first_depth_received = received;
+                }
+                final_depth_timestamp = info.timestamp_monotonic_ns;
+                final_depth_received = received;
+                ++depth_count;
                 printf("Depth %ux%u, timestamp: %llu ns\n", info.width, info.height,
                        (unsigned long long)info.timestamp_monotonic_ns);
             }
@@ -139,6 +208,31 @@ int main(int argc, char **argv)
         nanosleep(&delay, NULL);
 #endif
     }
+    if (depth && cb_connected(camera))
+    {
+        const uint64_t request = cb_next_request_id(camera);
+        atomic_store(&shutdown_request, request);
+        if (!cb_set_disparity_enabled(camera, 0, request))
+        {
+            const time_t deadline = time(NULL) + 3;
+            while (!atomic_load(&shutdown_complete) && cb_connected(camera) && time(NULL) < deadline)
+            {
+#ifdef _WIN32
+                Sleep(20);
+#else
+                struct timespec delay = {0, 20000000};
+                nanosleep(&delay, NULL);
+#endif
+            }
+        }
+    }
+    if (depth_count > 1 && final_depth_timestamp > first_depth_timestamp &&
+        final_depth_received > first_depth_received)
+        printf("DEPTH_SUMMARY frames=%u capture_fps=%.3f delivered_fps=%.3f\n", depth_count,
+               (depth_count - 1) * 1e9 / (double)(final_depth_timestamp - first_depth_timestamp),
+               (depth_count - 1) / (final_depth_received - first_depth_received));
+    free(disparity);
+    free(rgb);
     cb_video_close(stream);
     cb_close(camera);
     return 0;

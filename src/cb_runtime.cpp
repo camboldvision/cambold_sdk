@@ -23,6 +23,7 @@
 #include <locale>
 #include <sstream>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -93,6 +94,27 @@ uint64_t monotonic_ns()
 {
     const auto now = Clock::now().time_since_epoch();
     return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+}
+
+uint64_t initial_request_id()
+{
+    // A gadget may retain replies after a host closes its bulk handle. Do not
+    // reuse another SDK instance's IDs and mistake those replies for new ones.
+    // Keep the initial value exactly representable by JavaScript clients.
+    static std::atomic<uint64_t> next{[] {
+        uint64_t seed = monotonic_ns();
+        try
+        {
+            std::random_device random;
+            seed ^= (uint64_t(random()) << 32) ^ uint64_t(random());
+        }
+        catch (...)
+        {
+            seed ^= uint64_t(std::chrono::system_clock::now().time_since_epoch().count());
+        }
+        return (seed & ((uint64_t{1} << 52) - 1)) + 1;
+    }()};
+    return next.fetch_add(uint64_t{1} << 24);
 }
 
 void copy_string(const std::string &value, char *out, size_t capacity)
@@ -1064,7 +1086,7 @@ class SdkImpl
     std::atomic<bool> calibration_supported_{false};
     std::unique_ptr<CbSlam> slam_;
     std::once_flag slam_start_;
-    std::atomic<uint64_t> request_id_{1};
+    std::atomic<uint64_t> request_id_{initial_request_id()};
     std::atomic<uint64_t> sequence_{1};
 
     CbDisparityAssembler disparity_assembler_;

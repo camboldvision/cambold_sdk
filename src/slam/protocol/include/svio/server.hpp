@@ -114,6 +114,10 @@ class Server
     std::map<std::uint16_t, Subscription> subscriptions_;
     std::deque<Frame> control_;
     std::map<std::uint16_t, std::deque<Frame>> data_;
+    // Finish an image once its first fragment leaves the queue. Keep only the
+    // latest complete successor, so a slow consumer cannot accumulate latency.
+    std::deque<Frame> pending_image_;
+    bool image_started_ = false;
     std::deque<TimedImu> imu_;
     std::deque<Op> operations_;
     std::size_t payload_limit_ = 4096, budget_ = 65536;

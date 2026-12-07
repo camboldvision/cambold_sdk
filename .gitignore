@@ -4,7 +4,6 @@
 /CMakeCache.txt
 /cmake_install.cmake
 /Makefile
-tests/
 /.cache/
 *.o
 *.obj

@@ -15,7 +15,6 @@ namespace cambold_ipc
 constexpr const char *stereo_socket = "/run/soc-camera/stereo.sock";
 constexpr std::uint32_t stereo_magic = 0x4c534243;
 constexpr std::uint32_t stereo_version = 2;
-constexpr std::size_t stereo_capacity = 512 * 512 * 10;
 // Native little-endian AArch64 IPC. Both RGB24 eyes and optical-axis depth
 // (float32 metres, 0 invalid) refer to this same capture timestamp and grid.
 struct StereoFrameInfo
@@ -51,7 +50,8 @@ struct StereoSettings
 {
     std::uint32_t mode = 0, frame_rate = 0, projection = 0;
     float focal_px = 0, vertical_fov = 180;
-    float cy = std::numeric_limits<float>::quiet_NaN(); // NaN selects image centre.
+    float cy = std::numeric_limits<float>::quiet_NaN(); // perspective principal Y
+    float cx = std::numeric_limits<float>::quiet_NaN(); // cylindrical principal X
 };
 struct StereoMode
 {
@@ -61,7 +61,7 @@ struct StereoConfiguration
 {
     StereoSettings settings;
     std::uint32_t enabled = 0, mode_count = 0;
-    std::array<StereoMode, 32> modes{};
+    std::vector<StereoMode> modes;
 };
 StereoConfiguration stereo_configuration(const StereoSettings *desired = nullptr,
                                          const std::string &path = stereo_socket);
@@ -72,7 +72,7 @@ class StereoServer
     using Latest = std::function<std::shared_ptr<const StereoFrame>()>;
     using Configure =
         std::function<int(const StereoSettings *, StereoConfiguration &, std::string &)>;
-    StereoServer(Lease, Latest, const std::string &path = stereo_socket, Configure configure = {});
+    StereoServer(Lease, Latest, std::size_t capacity, const std::string &path = stereo_socket, Configure configure = {});
     ~StereoServer();
     StereoServer(const StereoServer &) = delete;
     StereoServer &operator=(const StereoServer &) = delete;
@@ -87,6 +87,7 @@ class StereoServer
     Latest latest_;
     std::string path_;
     Configure configure_;
+    std::size_t memory_size_ = 0;
     int listener_ = -1, memory_ = -1;
     void *mapping_ = nullptr;
     std::atomic<bool> stop_{false}, demand_{false};
@@ -104,6 +105,7 @@ class StereoClient
     void setDense(bool dense);
 
   private:
+    std::size_t memory_size_ = 0;
     int socket_ = -1, memory_ = -1;
     void *mapping_ = nullptr;
     std::uint64_t cursor_ = 0, minimum_timestamp_ = 0;

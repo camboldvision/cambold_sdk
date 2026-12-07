@@ -142,7 +142,7 @@ int cb_decode_device_config(const uint8_t *payload, size_t payload_size,
     if (!payload || !out_config || payload_size < 24 || read_u32_le(payload) != 1)
         return -EINVAL;
     count = read_u32_le(payload + 20);
-    if (count > CB_MAX_FRAME_RATES || payload_size != 24u + count * 4u)
+    if ((payload_size - 24u) % 4u || count != (payload_size - 24u) / 4u)
         return -EINVAL;
     memset(out_config, 0, sizeof(*out_config));
     out_config->valid_flags = read_u32_le(payload + 4) &
@@ -156,13 +156,31 @@ int cb_decode_device_config(const uint8_t *payload, size_t payload_size,
         return -EINVAL;
     for (i = 0; i < count; ++i)
     {
-        out_config->frame_rates[i] = read_u32_le(payload + 24u + i * 4u);
-        if (out_config->frame_rates[i] == 0)
+        if (read_u32_le(payload + 24u + (size_t)i * 4u) == 0)
             return -EINVAL;
     }
     return 0;
 }
 
+int cb_decode_frame_rates(const uint8_t *payload, size_t size, uint32_t *rates, size_t *count)
+{
+    cb_device_config config;
+    int result;
+    if (!count)
+        return -EINVAL;
+    result = cb_decode_device_config(payload, size, &config);
+    if (result)
+        return result;
+    if ((!rates && config.frame_rate_count) || *count < config.frame_rate_count)
+    {
+        *count = config.frame_rate_count;
+        return -ENOSPC;
+    }
+    for (uint32_t i = 0; i < config.frame_rate_count; ++i)
+        rates[i] = read_u32_le(payload + 24u + (size_t)i * 4u);
+    *count = config.frame_rate_count;
+    return 0;
+}
 int cb_decode_imu_batch(const uint8_t *payload, size_t payload_size, cb_imu_sample *out_samples,
                         size_t *inout_sample_count)
 {
@@ -249,6 +267,11 @@ int cb_set_disparity_enabled(cb_t *host, int enabled, uint64_t id)
     const uint8_t b = enabled ? 1 : 0;
     return cb_internal_request(host, CB_STEREO_ENABLE_REQ, &b, 1, id);
 }
+int cb_set_disparity_filter_enabled(cb_t *host, int enabled, uint64_t id)
+{
+    const uint8_t b = enabled ? 1 : 0;
+    return cb_internal_request(host, CB_STEREO_FILTER_SET_REQ, &b, 1, id);
+}
 int cb_set_disparity_config(cb_t *host, uint32_t mode, float focal, uint64_t id)
 {
     uint8_t p[8];
@@ -268,8 +291,7 @@ int cb_set_disparity_config_ex(cb_t *host, uint32_t mode, float focal, uint32_t 
 {
     uint8_t p[16];
     uint32_t fields[4];
-    if (!mode || !isfinite(focal) || focal <= 0 || projection > 1 || !isfinite(fov) || fov < 30 ||
-        fov > 180)
+    if (!mode || !isfinite(focal) || focal <= 0 || projection > 1 || !isfinite(fov) || fov <= 0)
         return -EINVAL;
     fields[0] = mode;
     memcpy(fields + 1, &focal, 4);
@@ -286,7 +308,7 @@ int cb_set_disparity_config_with_cy(cb_t *host, uint32_t mode, float focal,
     uint8_t p[20];
     uint32_t fields[5];
     if (!mode || !isfinite(focal) || focal <= 0 || projection > 1 ||
-        !isfinite(fov) || fov < 30 || fov > 180 || !isfinite(cy))
+        !isfinite(fov) || fov <= 0 || !isfinite(cy))
         return -EINVAL;
     fields[0] = mode;
     memcpy(fields + 1, &focal, 4);
@@ -298,19 +320,47 @@ int cb_set_disparity_config_with_cy(cb_t *host, uint32_t mode, float focal,
             p[4 * j + i] = (uint8_t)(fields[j] >> (8 * i));
     return cb_internal_request(host, CB_STEREO_CONFIG_REQ, p, sizeof(p), id);
 }
+int cb_set_disparity_config_with_cx(cb_t *host, uint32_t mode, float focal,
+                                   uint32_t projection, float fov, float cx, uint64_t id)
+{
+    uint8_t p[24];
+    uint32_t fields[6];
+    const float cy = NAN;
+    if (!mode || !isfinite(focal) || focal <= 0 || projection > 1 ||
+        !isfinite(fov) || fov <= 0 || !isfinite(cx)) return -EINVAL;
+    fields[0] = mode; memcpy(fields + 1, &focal, 4); fields[2] = projection;
+    memcpy(fields + 3, &fov, 4); memcpy(fields + 4, &cy, 4); memcpy(fields + 5, &cx, 4);
+    for (int j = 0; j < 6; ++j)
+        for (int i = 0; i < 4; ++i) p[4*j+i] = (uint8_t)(fields[j] >> (8*i));
+    return cb_internal_request(host, CB_STEREO_CONFIG_REQ, p, sizeof(p), id);
+}
+static void decode_stereo_mode(const uint8_t *m, uint32_t version, cb_stereo_mode *d)
+{
+    d->id = read_u32_le(m);
+    d->width = read_u32_le(m + 4);
+    d->height = read_u32_le(m + 8);
+    d->network_width = read_u32_le(m + 12);
+    d->network_height = read_u32_le(m + 16);
+    d->max_fps = version >= 2 ? read_u32_le(m + 20) : 0;
+    d->projection = version >= 3 ? read_u32_le(m + 24) : 0;
+    d->model_type = version >= 6 ? read_u32_le(m + 28) : 0;
+}
 int cb_decode_stereo_status(const uint8_t *p, size_t n, cb_stereo_status *out)
 {
     uint32_t count, version, stride, header;
+    size_t message_offset;
     if (!p || !out || n < 25)
         return -EINVAL;
     version = read_u32_le(p);
-    if (version < 1 || version > 4)
+    if (version < 1 || version > 8)
         return -EINVAL;
-    stride = version >= 3 ? 28u : version == 2 ? 24u : 20u;
-    header = version == 4 ? 36u : version == 3 ? 32u : 24u;
+    stride = version >= 6 ? 32u : version >= 3 ? 28u : version == 2 ? 24u : 20u;
+    header = version >= 8 ? 76u : version >= 7 ? 44u : version >= 5 ? 40u : version == 4 ? 36u : version == 3 ? 32u : 24u;
     count = read_u32_le(p + 20);
-    if (count > CB_MAX_STEREO_MODES || n < header + 1 + count * stride ||
-        n > header + count * stride + 256 || p[n - 1] != 0)
+    if (n <= header || count > (n - header - 1) / stride)
+        return -EINVAL;
+    message_offset = header + (size_t)count * stride;
+    if (n - message_offset > sizeof(out->message) || p[n - 1] != 0)
         return -EINVAL;
     memset(out, 0, sizeof(*out));
     out->flags = read_u32_le(p + 4);
@@ -320,32 +370,57 @@ int cb_decode_stereo_status(const uint8_t *p, size_t n, cb_stereo_status *out)
     out->mode_count = count;
     out->projection = version >= 3 ? read_u32_le(p + 24) : 0;
     out->vertical_fov_deg = version >= 3 ? read_float_le(p + 28) : 180;
-    out->cy = version == 4 ? read_float_le(p + 32) : 0;
+    out->cy = version >= 4 ? read_float_le(p + 32) : 0;
+    out->maximum_disparity = version >= 5 ? read_float_le(p + 36) : 0;
+    out->cx = version >= 7 ? read_float_le(p + 40) : 0;
+    if (version >= 8) for (uint32_t i=0;i<2;++i) {
+        const uint8_t *v=p+44+16*i;
+        cb_stereo_view_settings *s=&out->saved_views[i];
+        s->mode_id=read_u32_le(v);s->focal_px=read_float_le(v+4);
+        s->principal=read_float_le(v+8);s->vertical_fov_deg=read_float_le(v+12);
+        if (!isfinite(s->focal_px) || (s->mode_id && s->focal_px<=0) ||
+            !isfinite(s->principal) || !isfinite(s->vertical_fov_deg) || s->vertical_fov_deg<=0) return -EINVAL;
+    }
     if (!isfinite(out->focal_px) || out->focal_px <= 0 || out->projection > 1 ||
-        !isfinite(out->vertical_fov_deg) || out->vertical_fov_deg < 30 ||
-        out->vertical_fov_deg > 180 || !isfinite(out->cy))
+        !isfinite(out->vertical_fov_deg) || out->vertical_fov_deg <= 0 || !isfinite(out->cy) ||
+        !isfinite(out->maximum_disparity) || out->maximum_disparity < 0 || !isfinite(out->cx))
         return -EINVAL;
     for (uint32_t i = 0; i < count; ++i)
     {
-        const uint8_t *m = p + header + i * stride;
-        cb_stereo_mode *d = out->modes + i;
-        d->id = read_u32_le(m);
-        d->width = read_u32_le(m + 4);
-        d->height = read_u32_le(m + 8);
-        d->network_width = read_u32_le(m + 12);
-        d->network_height = read_u32_le(m + 16);
-        d->max_fps = version >= 2 ? read_u32_le(m + 20) : 20u;
-        d->projection = version >= 3 ? read_u32_le(m + 24) : 0;
-        if (!d->id || !d->width || !d->height || d->width > CB_MAX_DISPARITY_WIDTH ||
-            d->height > CB_MAX_DISPARITY_HEIGHT || d->network_width < d->width ||
-            d->network_height < d->height || d->network_width > CB_MAX_DISPARITY_WIDTH ||
-            d->network_height > CB_MAX_DISPARITY_HEIGHT || d->projection > 1 ||
-            (d->max_fps != 20 && d->max_fps != 15 && d->max_fps != 10))
+        cb_stereo_mode d;
+        decode_stereo_mode(p + header + (size_t)i * stride, version, &d);
+        if (!d.id || !d.width || !d.height || !d.network_width || !d.network_height ||
+            d.projection > 1 || (version >= 2 && !d.max_fps))
             return -EINVAL;
-        if (version < 4 && d->id == out->mode_id)
-            out->cy = (d->height - 1) * .5f;
+        if (d.id == out->mode_id) {
+            if (version < 4) out->cy = (d.height - 1) * .5f;
+            if (version < 7) out->cx = (d.width - 1) * .5f;
+        }
     }
-    memcpy(out->message, p + header + count * stride, n - header - count * stride);
+    memcpy(out->message, p + message_offset, n - message_offset);
+    return 0;
+}
+int cb_decode_stereo_modes(const uint8_t *p, size_t n, cb_stereo_mode *modes, size_t *count)
+{
+    cb_stereo_status status;
+    uint32_t version, stride, header;
+    int result;
+    if (!count)
+        return -EINVAL;
+    result = cb_decode_stereo_status(p, n, &status);
+    if (result)
+        return result;
+    if ((!modes && status.mode_count) || *count < status.mode_count)
+    {
+        *count = status.mode_count;
+        return -ENOSPC;
+    }
+    version = read_u32_le(p);
+    stride = version >= 6 ? 32u : version >= 3 ? 28u : version == 2 ? 24u : 20u;
+    header = version >= 8 ? 76u : version >= 7 ? 44u : version >= 5 ? 40u : version == 4 ? 36u : version == 3 ? 32u : 24u;
+    for (uint32_t i = 0; i < status.mode_count; ++i)
+        decode_stereo_mode(p + header + (size_t)i * stride, version, modes + i);
+    *count = status.mode_count;
     return 0;
 }
 float cb_fp16_to_float(uint16_t half)
@@ -404,8 +479,7 @@ int cb_decode_disparity(const uint8_t *p, size_t n, cb_disparity *out, const uin
     out->cy = read_float_le(p + 44);
     out->baseline_metres = read_float_le(p + 48);
     out->disparity_format = read_u32_le(p + 52);
-    if (!out->frame_id || !out->width || !out->height || out->width > CB_MAX_DISPARITY_WIDTH ||
-        out->height > CB_MAX_DISPARITY_HEIGHT || out->disparity_format != CB_DISPARITY_FP16 ||
+    if (!out->frame_id || !out->width || !out->height || out->disparity_format != CB_DISPARITY_FP16 ||
         !isfinite(out->focal_px) || out->focal_px <= 0 || !isfinite(out->cx) ||
         !isfinite(out->cy) || !isfinite(out->baseline_metres) || out->baseline_metres <= 0)
         return -EINVAL;
@@ -414,7 +488,10 @@ int cb_decode_disparity(const uint8_t *p, size_t n, cb_disparity *out, const uin
     out->vertical_fov_deg = version == 3 ? read_float_le(p + 72) : 0;
     if (out->projection > 1 || !isfinite(out->fy) || out->fy <= 0 ||
         (version == 3 && read_u32_le(p + 76) != 80) || !isfinite(out->vertical_fov_deg) ||
-        (out->projection == 1 && (out->vertical_fov_deg < 30 || out->vertical_fov_deg > 180)))
+        (out->projection == 1 && out->vertical_fov_deg <= 0))
+        return -EINVAL;
+    /* Bound multiplication by the actual payload before computing any sizes. */
+    if (out->width > ((n - header) / 4) / out->height)
         return -EINVAL;
     pixels = (size_t)out->width * out->height;
     if (read_u32_le(p + 56) != pixels * 2 || read_u32_le(p + 60) != pixels * 2 ||

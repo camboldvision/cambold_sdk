@@ -17,16 +17,16 @@ svio::Json subscriptions(bool images, bool dense, double budget)
 {
     svio::Json streams = svio::Json::array();
     for (auto id : svio::active_streams)
-        streams.push_back({{"name", svio::stream_name(id)},
+    {
+        svio::Json stream{{"name", svio::stream_name(id)},
                            {"enabled", id == 1 || id == 3 || (id == 9 ? dense : id == 7 && images)},
-                           {"max_hz", id == 1   ? svio::pose_max_hz
-                                      : id == 2 ? 200
-                                      : id == 3 ? 1
-                                      : id == 9 ? 1
-                                                : svio::preview_max_hz},
                            {"max_points", id == 9   ? svio::dense_point_limit
                                           : id == 3 ? svio::keyframe_limit
-                                                    : 128}});
+                                                    : 128}};
+        // Omit a client-side image rate: the board supplies its own limit.
+        if(id == 3 || id == 9)stream["max_hz"] = 1;
+        streams.push_back(std::move(stream));
+    }
     return {{"tx_budget_bytes_per_sec", static_cast<unsigned>(budget)}, {"streams", streams}};
 }
 } // namespace

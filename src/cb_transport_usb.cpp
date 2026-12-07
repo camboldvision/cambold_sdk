@@ -303,7 +303,7 @@ bool winusb_transfer(void *file_ptr, void *handle_ptr, uint8_t endpoint, uint8_t
 {
     if (timed_out)
         *timed_out = false;
-    HANDLE file = static_cast<HANDLE>(file_ptr);
+    (void)file_ptr;
     WINUSB_INTERFACE_HANDLE handle = static_cast<WINUSB_INTERFACE_HANDLE>(handle_ptr);
     OVERLAPPED overlapped{};
     overlapped.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr);
@@ -317,6 +317,12 @@ bool winusb_transfer(void *file_ptr, void *handle_ptr, uint8_t endpoint, uint8_t
     ULONG count = 0;
     BOOL ok = read ? WinUsb_ReadPipe(handle, endpoint, data, length, &count, &overlapped)
                    : WinUsb_WritePipe(handle, endpoint, data, length, &count, &overlapped);
+    if (ok)
+    {
+        if (transferred) *transferred = count;
+        CloseHandle(overlapped.hEvent);
+        return true;
+    }
     if (!ok && GetLastError() != ERROR_IO_PENDING)
     {
         if (error)
@@ -333,18 +339,26 @@ bool winusb_transfer(void *file_ptr, void *handle_ptr, uint8_t endpoint, uint8_t
     DWORD wait = WaitForSingleObject(overlapped.hEvent, timeout_ms);
     if (wait == WAIT_TIMEOUT)
     {
+        // OVERLAPPED and its buffer must outlive cancellation completion.
         (void)WinUsb_AbortPipe(handle, endpoint);
+        (void)WinUsb_GetOverlappedResult(handle, &overlapped, &count, TRUE);
+        if (transferred) *transferred = count;
         if (timed_out)
             *timed_out = true;
         CloseHandle(overlapped.hEvent);
         return true;
     }
-    if (wait != WAIT_OBJECT_0 || !GetOverlappedResult(file, &overlapped, &count, FALSE))
+    if (wait != WAIT_OBJECT_0 || !WinUsb_GetOverlappedResult(handle, &overlapped, &count, FALSE))
     {
+        const DWORD failure = GetLastError();
+        if (wait != WAIT_OBJECT_0) {
+            (void)WinUsb_AbortPipe(handle, endpoint);
+            (void)WinUsb_GetOverlappedResult(handle, &overlapped, &count, TRUE);
+        }
         if (error)
         {
             std::ostringstream out;
-            out << "WinUSB transfer failed: " << GetLastError();
+            out << "WinUSB transfer failed: " << failure;
             *error = out.str();
         }
         CloseHandle(overlapped.hEvent);
@@ -359,6 +373,18 @@ bool winusb_transfer(void *file_ptr, void *handle_ptr, uint8_t endpoint, uint8_t
 #endif // _WIN32
 
 } // namespace
+
+#ifdef _WIN32
+struct CbTransport::WinUsbRead
+{
+    OVERLAPPED operation{};
+    std::vector<uint8_t> bytes = std::vector<uint8_t>(64 * 1024);
+    size_t offset = 0, count = 0;
+    bool pending = false;
+    WinUsbRead() { operation.hEvent = CreateEventA(nullptr, TRUE, FALSE, nullptr); }
+    ~WinUsbRead() { if (operation.hEvent) CloseHandle(operation.hEvent); }
+};
+#endif
 
 std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, bool control,
                                                std::string *error)
@@ -581,14 +607,42 @@ size_t CbTransport::read(uint8_t *data, size_t capacity, int timeout_ms)
     {
         if (!data || capacity == 0)
             return 0;
-        const ULONG length = static_cast<ULONG>(std::min<size_t>(capacity, ULONG_MAX));
-        ULONG transferred = 0;
-        bool timed_out = false;
-        std::string error;
-        if (!winusb_transfer(winusb_file_, winusb_handle_, endpoint_in_, data, length,
-                             transfer_timeout, true, &transferred, &timed_out, &error))
-            throw std::runtime_error(error.empty() ? "WinUSB bulk IN failed" : error);
-        return timed_out ? 0 : static_cast<size_t>(transferred);
+        if (!winusb_read_) winusb_read_ = std::make_shared<WinUsbRead>();
+        auto &read = *winusb_read_;
+        const auto handle = static_cast<WINUSB_INTERFACE_HANDLE>(winusb_handle_);
+        if (!read.operation.hEvent) throw std::runtime_error("USB read event creation failed");
+        if (read.offset == read.count)
+        {
+            if (!read.pending)
+            {
+                ResetEvent(read.operation.hEvent);
+                ULONG count = 0;
+                const BOOL ok = WinUsb_ReadPipe(static_cast<WINUSB_INTERFACE_HANDLE>(winusb_handle_),
+                    endpoint_in_, read.bytes.data(), ULONG(read.bytes.size()), &count, &read.operation);
+                if (!ok && GetLastError() != ERROR_IO_PENDING)
+                    throw std::runtime_error("WinUSB bulk IN submission failed: " + std::to_string(GetLastError()));
+                read.pending = !ok;
+                if (ok) {
+                    read.offset = 0;
+                    read.count = count;
+                }
+            }
+            if (read.pending) {
+                const DWORD wait = WaitForSingleObject(read.operation.hEvent, transfer_timeout);
+                // Keep the request, buffer and event alive across polls.
+                if (wait == WAIT_TIMEOUT) return 0;
+                DWORD count = 0;
+                if (wait != WAIT_OBJECT_0 || !WinUsb_GetOverlappedResult(handle, &read.operation, &count, FALSE))
+                    throw std::runtime_error("WinUSB bulk IN completion failed: " + std::to_string(GetLastError()));
+                read.pending = false;
+                read.offset = 0;
+                read.count = count;
+            }
+        }
+        const size_t count = std::min(capacity, read.count - read.offset);
+        std::copy_n(read.bytes.data() + read.offset, count, data);
+        read.offset += count;
+        return count;
     }
 #endif
     if (!handle_)
@@ -600,7 +654,7 @@ size_t CbTransport::read(uint8_t *data, size_t capacity, int timeout_ms)
     const int rc = libusb_bulk_transfer(handle_, endpoint_in_, data, length, &transferred,
                                         static_cast<unsigned int>(transfer_timeout));
     if (rc == LIBUSB_ERROR_TIMEOUT)
-        return 0;
+        return static_cast<size_t>(std::max(transferred, 0));
     if (rc != LIBUSB_SUCCESS)
         throw std::runtime_error(usb_error(rc, "bulk IN"));
     return static_cast<size_t>(std::max(transferred, 0));
@@ -609,6 +663,15 @@ size_t CbTransport::read(uint8_t *data, size_t capacity, int timeout_ms)
 void CbTransport::close()
 {
 #ifdef _WIN32
+    if (winusb_read_ && winusb_read_->pending && winusb_file_)
+    {
+        const auto handle = static_cast<WINUSB_INTERFACE_HANDLE>(winusb_handle_);
+        (void)WinUsb_AbortPipe(handle, endpoint_in_);
+        DWORD count = 0;
+        (void)WinUsb_GetOverlappedResult(handle, &winusb_read_->operation, &count, TRUE);
+        winusb_read_->pending = false;
+    }
+    winusb_read_.reset();
     if (winusb_handle_)
     {
         WinUsb_Free(static_cast<WINUSB_INTERFACE_HANDLE>(winusb_handle_));

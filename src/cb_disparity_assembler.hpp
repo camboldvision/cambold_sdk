@@ -1,18 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "cb_sdk.h"
-#include <chrono>
 #include <cstdint>
 #include <memory>
 #include <vector>
 // USB framing and IMU decoding stay on the transport thread. Assembly is
-// bounded to one image, consecutive offsets, one generation and 500 ms.
+// bounded to one image, consecutive offsets, one generation. Storage grows only with received, validated bytes.
 class CbDisparityAssembler
 {
     std::vector<uint8_t> bytes_;
     uint64_t id_ = 0;
     uint32_t generation_ = 0, total_ = 0;
-    std::chrono::steady_clock::time_point start_;
     static uint32_t u32(const uint8_t *p)
     {
         return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -50,7 +48,7 @@ class CbDisparityAssembler
     }
     std::shared_ptr<std::vector<uint8_t>> accept(const uint8_t *p, size_t n)
     {
-        if (!p || n <= 24 || n > 24 + 4096)
+        if (!p || n <= 24)
         {
             reset();
             return {};
@@ -58,9 +56,8 @@ class CbDisparityAssembler
         const uint64_t id = u64(p);
         const uint32_t gen = u32(p + 8), total = u32(p + 12), offset = u32(p + 16);
         const size_t length = n - 24;
-        const auto now = std::chrono::steady_clock::now();
         if (!id || total < 64 ||
-            total > 80 + 4 * CB_MAX_DISPARITY_WIDTH * CB_MAX_DISPARITY_HEIGHT || offset > total ||
+            offset > total ||
             length > total - offset || crc32(p + 24, length) != u32(p + 20))
         {
             reset();
@@ -72,16 +69,28 @@ class CbDisparityAssembler
             id_ = id;
             generation_ = gen;
             total_ = total;
-            start_ = now;
-            bytes_.reserve(total);
         }
-        if (id != id_ || gen != generation_ || total != total_ || offset != bytes_.size() ||
-            now - start_ > std::chrono::milliseconds(500))
+        if (id != id_ || gen != generation_ || total != total_ || offset != bytes_.size())
         {
             reset();
             return {};
         }
         bytes_.insert(bytes_.end(), p + 24, p + n);
+        // Validate geometry as soon as its header arrives; never reserve an
+        // untrusted advertised total before receiving its actual contents.
+        if (bytes_.size() >= 64)
+        {
+            const auto version = u32(bytes_.data());
+            const uint32_t header = version == 3 ? 80 : 64;
+            const auto width = u32(bytes_.data() + 28), height = u32(bytes_.data() + 32);
+            if ((version != 2 && version != 3) || total_ < header || !width || !height ||
+                width > ((total_ - header) / 4) / height ||
+                uint64_t(width) * height * 4 != total_ - header)
+            {
+                reset();
+                return {};
+            }
+        }
         if (bytes_.size() != total_)
             return {};
         if ((u32(bytes_.data()) != 2 && u32(bytes_.data()) != CB_DISPARITY_FRAME_VERSION) ||

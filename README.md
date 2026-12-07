@@ -109,6 +109,7 @@ macOS 的驱动捕获作用于整个复合 USB 设备。捕获期间，MTP、系
 | JPEG | `cb_video_open/start/stop/close`、`cb_video_frame` 回调 |
 | IMU | `cb_set_imu_output`、`CB_EVENT_IMU_BATCH`、`cb_decode_imu_batch` |
 | 深度和颜色 | `cb_set_disparity_enabled`、`cb_get_disparity` |
+| 视差过滤 | `cb_set_disparity_filter_enabled`，通过 `CB_STEREO_FILTER_SUPPORTED/ENABLED` 查询支持情况与状态 |
 | 投影和三维坐标 | `cb_set_disparity_config_ex`、`cb_disparity_to_point` |
 | SLAM | `cb_slam_start/stop`、`cb_slam_set_processing`、`cb_slam_set_elevator`、`cb_slam_get_pose`、`cb_slam_poll_json` |
 | 相机标定 | `cb_calibration_command`、`cb_get_calibration_status`、`cb_get_calibration_preview`、`cb_request_calibration_report` |
@@ -118,6 +119,9 @@ macOS 的驱动捕获作用于整个复合 USB 设备。捕获期间，MTP、系
 中点；深度及同帧 RGB 使用源图像时间，不使用推理完成或主机收到时间。视差为
 FP16 位模式，颜色为 RGB565；`cb_get_disparity` 原子地复制同一帧的两个平面。
 针孔和圆柱模式的三维计算统一调用 `cb_disparity_to_point`。
+
+视差过滤可在推理期间切换，过滤右目视野外及遮挡区域。开关只保存在板端内存中，
+重启后默认开启，不写入 EEPROM；关闭再开启深度预览不会重置开关。
 
 SLAM 完成初始化后，位姿按 IMU 的 200 Hz 采样节奏更新，USB 和 LOCAL 后端默认
 均订阅 200 Hz。`cb_slam_get_pose()` 返回最新有效位姿；需要按此频率读取时，应在
@@ -226,3 +230,9 @@ SLAM。关闭时保留已估计的世界位置与速度，并恢复普通定位�
 CamBold SDK 的第一方代码使用 [Apache License 2.0](LICENSE)，版权归
 CamBold contributors 所有。第三方代码保留各自的许可与版权声明，详见
 [THIRD_PARTY.md](THIRD_PARTY.md)。
+
+### 设备能力与动态缓冲区
+
+分辨率、帧率和模式由板端上报并校验，SDK 不再保存尺寸上限或帧率白名单。调用 `cb_decode_stereo_status()` 获取 `mode_count`，再用 `cb_decode_stereo_modes()` 读取模式列表；帧率列表使用 `cb_decode_frame_rates()`。列表由调用者分配，可传入空指针查询数量（返回 `-ENOSPC`）。视差缓冲区按 `cb_get_disparity()` 返回的宽高分配。
+
+此次更新移除了 `cb_stereo_status.modes` 和 `cb_device_config.frame_rates` 固定数组，需按新接口重新编译应用。完整示例见 `examples/camera.c` 和 Wiki 第二章。

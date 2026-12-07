@@ -134,7 +134,6 @@ extern "C"
         CB_VIDEO_EXPOSURE_RIGHT_VALID = 4u
     };
 
-#define CB_MAX_FRAME_RATES 64u
     enum cb_device_config_flags
     {
         CB_CONFIG_FRAME_RATE_VALID = 1u,
@@ -146,7 +145,6 @@ extern "C"
         uint32_t frame_rate;
         uint32_t imu_output_enabled;
         uint32_t frame_rate_count;
-        uint32_t frame_rates[CB_MAX_FRAME_RATES];
     } cb_device_config;
 
     typedef void (*cb_video_frame_callback)(const cb_video_frame *frame, void *user);
@@ -190,27 +188,40 @@ extern "C"
         void *user;
     } cb_config;
 
-#define CB_MAX_STEREO_MODES 16u
-#define CB_MAX_DISPARITY_WIDTH 512u
-#define CB_MAX_DISPARITY_HEIGHT 512u
     enum cb_stereo_flags
     {
         CB_STEREO_AVAILABLE = 1u,
         CB_STEREO_CALIBRATION_VALID = 2u,
         CB_STEREO_MODELS_VALID = 4u,
-        CB_STEREO_ENABLED = 8u
+        CB_STEREO_ENABLED = 8u,
+        CB_STEREO_FILTER_SUPPORTED = 16u,
+        CB_STEREO_FILTER_ENABLED = 32u
     };
     enum cb_stereo_error
     {
         CB_STEREO_CALIBRATION_ERROR = -2001,
         CB_STEREO_MODEL_ERROR = -2002
     };
+    enum cb_stereo_model_type
+    {
+        CB_STEREO_MODEL_UNSPECIFIED = 0,
+        CB_STEREO_MODEL_STANDARD = 1,
+        CB_STEREO_MODEL_HIGH_ACCURACY = 2
+    };
     typedef struct cb_stereo_mode
     {
         uint32_t id, width, height, network_width, network_height;
         uint32_t projection; /* 0 perspective/horizontal, 1 cylindrical/vertical. */
-        uint32_t max_fps;    /* Per-mode camera/disparity rate ceiling: 20, 15 or 10. */
+        uint32_t max_fps;    /* Reported by the device; zero means not reported (status v1). */
+        uint32_t model_type; /* Device-reported public class; zero for status v1-v5. */
     } cb_stereo_mode;
+    typedef struct cb_stereo_view_settings
+    {
+        uint32_t mode_id; /* Zero if the device does not report saved settings. */
+        float focal_px;
+        float principal; /* cy for perspective; cx for cylindrical. */
+        float vertical_fov_deg;
+    } cb_stereo_view_settings;
     typedef struct cb_stereo_status
     {
         uint32_t flags;
@@ -218,11 +229,13 @@ extern "C"
         uint32_t mode_id;
         float focal_px;
         uint32_t mode_count;
-        cb_stereo_mode modes[CB_MAX_STEREO_MODES];
         char message[256];
         uint32_t projection;
         float vertical_fov_deg;
         float cy; /* Principal point Y in rectified output pixels; may lie outside the image. */
+        float maximum_disparity; /* Reported network range in pixels, zero if not reported. */
+        float cx; /* Horizontal principal point; explicitly reported since status v7. */
+        cb_stereo_view_settings saved_views[2]; /* Projection-indexed; status v8. */
     } cb_stereo_status;
 /* Version 3 adds projection metadata; v2/v3 use binary16 pixel disparity. */
 #define CB_DISPARITY_FRAME_VERSION 3u
@@ -261,23 +274,39 @@ extern "C"
        Requests are asynchronous; completion uses EVENT_RESULT and STEREO_STATUS. */
     int cb_request_stereo_status(cb_t *, uint64_t request_id);
     int cb_set_disparity_enabled(cb_t *, int enable, uint64_t request_id);
+    /* Runtime-only visibility/occlusion filter. Defaults to enabled after boot.
+       Does not write EEPROM or restart inference. Completion and actual state
+       are returned through RESULT and STEREO_STATUS events. */
+    int cb_set_disparity_filter_enabled(cb_t *, int enable, uint64_t request_id);
     int cb_set_disparity_config(cb_t *, uint32_t mode_id, float focal_px, uint64_t request_id);
-    /* Extended configuration: cylindrical mode 13 is 256x256. vertical_fov_deg
-       is finite, 30..180 degrees. Stop SLAM and disable disparity before changing.
+    /* Extended configuration: choose a mode/projection advertised by the device.
+       The board validates its supported FOV. Stop SLAM and disable disparity before changing.
        Legacy set_disparity_config selects perspective and preserves its API. */
     int cb_set_disparity_config_ex(cb_t *, uint32_t mode_id, float focal_px, uint32_t projection,
                                    float vertical_fov_deg, uint64_t request_id);
     /* Explicit output principal point. Legacy configuration APIs reset cy to
-       (output_height - 1) / 2. Configure while stereo/SLAM is disabled. */
+       (output_height - 1) / 2. In cylindrical mode the board centres Y and
+       uses cx instead. Configure while stereo/SLAM is disabled. */
     int cb_set_disparity_config_with_cy(cb_t *, uint32_t mode_id, float focal_px,
                                        uint32_t projection, float vertical_fov_deg,
                                        float cy, uint64_t request_id);
+    /* Cylindrical principal point X. Y remains at the angular image centre.
+       Perspective configurations use the with_cy API. Values are in the
+       unrotated rectified output grid, before Viewer display rotation. */
+    int cb_set_disparity_config_with_cx(cb_t *, uint32_t mode_id, float focal_px,
+                                       uint32_t projection, float vertical_fov_deg,
+                                       float cx, uint64_t request_id);
     /* Reconstruct optical-camera XYZ metres from a disparity value in pixels.
        Cylindrical: rho=fx*B/d, X=(u-cx)*rho/fx, Y=rho*sin(theta),
        Z=rho*cos(theta), theta=(v-cy)/fy. Returns -EINVAL for invalid input. */
     int cb_disparity_to_point(const cb_disparity *, float u, float v, float disparity_px,
                               float xyz[3]);
+    /* Metadata contains mode_count, without a fixed-size mode array.
+       Decode modes into caller-owned storage. With modes=NULL or insufficient
+       capacity, *count receives the required count and -ENOSPC is returned.
+       On success *count is the decoded count. Payload lifetime is unchanged. */
     int cb_decode_stereo_status(const uint8_t *, size_t, cb_stereo_status *);
+    int cb_decode_stereo_modes(const uint8_t *, size_t, cb_stereo_mode *modes, size_t *count);
     /* EVENT_DISPARITY is delivered on a separate latest-frame worker. It can
        overlap other SDK callbacks. Payload pointers expire on callback return.
        Decoder returns two LE byte planes: FP16 disparity (0 invalid),
@@ -384,6 +413,8 @@ extern "C"
     /* Re-send the non-blocking HELLO/CAPS probe.  This is useful when the USB
        gadget or the board-side service became ready after the desktop app. */
     int cb_refresh_connection(cb_t *host);
+    /* Generate an opaque request ID. New SDK instances use different initial
+       values so queued replies from a previous connection cannot match it. */
     uint64_t cb_next_request_id(cb_t *host);
 
     int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc);
@@ -396,6 +427,8 @@ extern "C"
     /* Read actual board state and board-provided frame-rate options. Also sent
        automatically after HELLO; the callback receives EVENT_DEVICE_CONFIG. */
     int cb_request_device_config(cb_t *host, uint64_t request_id);
+    /* Query/copy advertised rates with caller-owned storage, as for stereo modes. */
+    int cb_decode_frame_rates(const uint8_t *, size_t, uint32_t *rates, size_t *count);
     int cb_decode_device_config(const uint8_t *payload, size_t payload_size,
                                 cb_device_config *out_config);
     int cb_set_imu_output(cb_t *host, int enable, uint64_t request_id);
