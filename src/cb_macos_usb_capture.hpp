@@ -1,15 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
-// macOS captures a whole USB device, not one interface. All SDK interfaces
-// share a lease so preview start/stop cannot detach active bulk handles.
 class CbMacUsbCapture
 {
   public:
-    static std::shared_ptr<CbMacUsbCapture> acquire(bool required, std::string *error);
+    static std::shared_ptr<CbMacUsbCapture> acquire(bool required, std::string *error)
+    {
+        return acquire(std::string(), 0, 0, required, error);
+    }
+    static std::shared_ptr<CbMacUsbCapture> acquire(const std::string &device_id,
+                                                    uint16_t vendor_id, uint16_t product_id,
+                                                    bool required, std::string *error);
     ~CbMacUsbCapture();
 
     CbMacUsbCapture(const CbMacUsbCapture &) = delete;

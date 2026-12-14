@@ -35,11 +35,13 @@ inline std::vector<uint8_t> packet(uint16_t type, uint64_t request, const uint8_
         v.insert(v.end(), p, p + n);
     return v;
 }
-inline bool active() {
-    int fd = open(lock_path, O_RDONLY | O_CLOEXEC);
+inline bool active(const char *path = lock_path) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return false;
-    bool busy = flock(fd, LOCK_EX | LOCK_NB) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+    // Observers may run concurrently in capture, USB and local SDK threads.
+    // Only the calibration owner's exclusive lease must make this probe busy.
+    bool busy = flock(fd, LOCK_SH | LOCK_NB) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     if (!busy)
         flock(fd, LOCK_UN);
     close(fd);

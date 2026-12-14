@@ -68,7 +68,7 @@ StereoConfiguration stereo_configuration(const StereoSettings *desired = nullptr
 class StereoServer
 {
   public:
-    using Lease = std::function<int(bool, bool)>;
+    using Lease = std::function<int(bool, bool, bool)>;
     using Latest = std::function<std::shared_ptr<const StereoFrame>()>;
     using Configure =
         std::function<int(const StereoSettings *, StereoConfiguration &, std::string &)>;
@@ -96,7 +96,8 @@ class StereoServer
 class StereoClient
 {
   public:
-    explicit StereoClient(const std::string &path = stereo_socket, bool dense = true);
+    explicit StereoClient(const std::string &path = stereo_socket, bool dense = true,
+                          bool diagnostic = false);
     ~StereoClient();
     StereoClient(const StereoClient &) = delete;
     StereoClient &operator=(const StereoClient &) = delete;

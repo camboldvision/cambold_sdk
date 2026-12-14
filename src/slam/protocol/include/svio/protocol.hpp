@@ -204,6 +204,7 @@ struct MapNode
 {
     KeyframePose pose;
     std::shared_ptr<const std::vector<DensePoint>> points;
+    std::shared_ptr<const std::vector<DensePoint>> sparse_points;
 };
 struct MapSnapshot
 {
@@ -221,6 +222,7 @@ enum class MapAction : std::uint8_t
     PoseBatch = 4,
     Graph = 5 // Complete pose/membership snapshot; apply only after the last chunk.
 };
+enum class MapGeometry : std::uint8_t { Dense = 0, Sparse = 1 };
 constexpr std::size_t map_delta_header_size = 96;
 constexpr std::size_t map_pose_wire_size = 36;
 constexpr std::size_t map_pose_batch_limit = (4096 - map_delta_header_size) / map_pose_wire_size;
@@ -230,6 +232,7 @@ struct MapDelta
     Context context;
     std::uint64_t sync = 0, revision = 0, id = 0;
     MapAction action = MapAction::Reset;
+    MapGeometry geometry = MapGeometry::Dense;
     std::uint32_t offset = 0, total = 0;
     KeyframePose pose;
     std::vector<DensePoint> points;

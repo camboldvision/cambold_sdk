@@ -1,16 +1,20 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "cb_native_video.hpp"
+#include "cb_transport.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <condition_variable>
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <cwctype>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <thread>
 #include <utility>
 #ifdef __APPLE__
@@ -24,6 +28,8 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <cfgmgr32.h>
+#include <setupapi.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
@@ -38,10 +44,63 @@ extern "C"
 namespace
 {
 
-constexpr int kVid = 0x2207;
-constexpr int kPid = 0x0019;
-constexpr unsigned int kWidth = 2160;
-constexpr unsigned int kHeight = 1280;
+constexpr uint16_t kDefaultVid = 0x2207;
+constexpr uint16_t kDefaultPid = 0x0019;
+constexpr unsigned int kDefaultPreferredWidth = 2160;
+constexpr unsigned int kDefaultPreferredHeight = 1280;
+
+uint16_t effective_vid(uint16_t vid) { return vid ? vid : kDefaultVid; }
+uint16_t effective_pid(uint16_t pid) { return pid ? pid : kDefaultPid; }
+
+std::string lowercase_ascii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+std::string trim_ascii(const std::string &value)
+{
+    size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])))
+        ++begin;
+    size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])))
+        --end;
+    return value.substr(begin, end - begin);
+}
+
+bool selector_matches_desc(const CbDeviceDescriptor &desc, const std::string &selector)
+{
+    if (selector.empty())
+        return true;
+    const std::string target = lowercase_ascii(trim_ascii(selector));
+    auto strip_prefix = [](const std::string &text, const char *prefix) -> std::string
+    {
+        const size_t len = std::strlen(prefix);
+        return (text.size() > len && text.compare(0, len, prefix) == 0) ? text.substr(len) : text;
+    };
+    const std::string stripped_serial = strip_prefix(target, "serial:");
+    const std::string stripped_usb = strip_prefix(target, "usb:");
+    const std::string id_l = lowercase_ascii(desc.id);
+    const std::string serial_l = lowercase_ascii(desc.serial);
+    const std::string loc_l = lowercase_ascii(desc.location);
+    if (!id_l.empty() && (target == id_l || stripped_serial == id_l || stripped_usb == id_l))
+        return true;
+    if (!serial_l.empty() && (target == serial_l || stripped_serial == serial_l))
+        return true;
+    if (!loc_l.empty() && (target == loc_l || stripped_usb == loc_l))
+        return true;
+    return false;
+}
+
+std::string format_vid_pid(uint16_t vid, uint16_t pid)
+{
+    char buffer[16]{};
+    std::snprintf(buffer, sizeof(buffer), "%04x:%04x", static_cast<unsigned>(vid),
+                  static_cast<unsigned>(pid));
+    return buffer;
+}
 
 #ifndef _WIN32
 const char *uvc_error_text(uvc_error_t error)
@@ -56,7 +115,7 @@ std::string hresult_text(HRESULT hr)
     return buffer;
 }
 
-bool is_target_device(IMFAttributes *device)
+bool get_symbolic_link_utf8(IMFAttributes *device, std::string *out)
 {
     WCHAR *symbolic = nullptr;
     UINT32 symbolic_length = 0;
@@ -64,25 +123,105 @@ bool is_target_device(IMFAttributes *device)
             MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, &symbolic,
             &symbolic_length)))
         return false;
-
-    std::wstring value(symbolic, symbolic_length);
+    const int needed =
+        WideCharToMultiByte(CP_UTF8, 0, symbolic, static_cast<int>(symbolic_length), nullptr, 0,
+                            nullptr, nullptr);
+    std::string text;
+    if (needed > 0)
+    {
+        text.resize(static_cast<size_t>(needed));
+        WideCharToMultiByte(CP_UTF8, 0, symbolic, static_cast<int>(symbolic_length), &text[0],
+                            needed, nullptr, nullptr);
+    }
     CoTaskMemFree(symbolic);
-    for (auto &character : value)
-        character = static_cast<wchar_t>(towlower(character));
+    *out = std::move(text);
+    return !out->empty();
+}
 
-    // A USB symbolic link contains USB#VID_xxxx&PID_xxxx[&MI_xx]#instance.
-    // Match only its hardware-ID component. Friendly names such as "UVC Camera"
-    // are shared by unrelated products and must never be used as a fallback.
-    const auto begin = value.find(L'#');
-    if (begin == std::wstring::npos)
+bool parse_usb_symbolic_link(const std::string &symbolic, uint16_t vid, uint16_t pid,
+                             std::string *out_instance_id)
+{
+    const std::string lower = lowercase_ascii(symbolic);
+    const auto first = lower.find('#');
+    if (first == std::string::npos)
         return false;
-    const auto end = value.find(L'#', begin + 1);
-    if (end == std::wstring::npos)
+    const auto second = lower.find('#', first + 1);
+    if (second == std::string::npos)
         return false;
-    const auto hardware_id = value.substr(begin + 1, end - begin - 1);
-    const std::wstring identity = L"vid_2207&pid_0019";
-    return hardware_id == identity ||
-           hardware_id.compare(0, identity.size() + 1, identity + L"&") == 0;
+    const auto third = lower.find('#', second + 1);
+    if (third == std::string::npos)
+        return false;
+
+    const std::string hardware_id = lower.substr(first + 1, second - first - 1);
+    char expected[32]{};
+    std::snprintf(expected, sizeof(expected), "vid_%04x&pid_%04x", static_cast<unsigned>(vid),
+                  static_cast<unsigned>(pid));
+    const std::string identity(expected);
+    if (hardware_id != identity &&
+        hardware_id.compare(0, identity.size() + 1, identity + "&") != 0)
+        return false;
+
+    if (out_instance_id)
+    {
+        std::string instance = "USB\\" + symbolic.substr(first + 1, third - first - 1);
+        std::replace(instance.begin(), instance.end(), '#', '\\');
+        *out_instance_id = std::move(instance);
+    }
+    return true;
+}
+
+bool resolve_mf_parent_identity(const std::string &usb_instance_id, DEVINST *out_parent_devinst,
+                                std::string *out_parent_serial)
+{
+    if (out_parent_devinst)
+        *out_parent_devinst = 0;
+    if (out_parent_serial)
+        out_parent_serial->clear();
+
+    DEVINST devinst = 0;
+    std::string mutable_id = usb_instance_id;
+    if (CM_Locate_DevNodeA(&devinst, &mutable_id[0], CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return false;
+
+    DEVINST current = devinst;
+    for (int depth = 0; depth < 3; ++depth)
+    {
+        char id_buf[512]{};
+        if (CM_Get_Device_IDA(current, id_buf, sizeof(id_buf), 0) == CR_SUCCESS)
+        {
+            std::string id_str(id_buf);
+            std::string upper = id_str;
+            std::transform(upper.begin(), upper.end(), upper.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+            if (upper.rfind("USB\\VID_", 0) == 0 && upper.find("&MI_") == std::string::npos)
+            {
+                if (out_parent_devinst)
+                    *out_parent_devinst = current;
+                const auto slash = id_str.rfind('\\');
+                if (out_parent_serial && slash != std::string::npos && slash + 1 < id_str.size())
+                {
+                    std::string tail = trim_ascii(id_str.substr(slash + 1));
+                    if (tail.find('&') == std::string::npos)
+                        *out_parent_serial = std::move(tail);
+                }
+                return true;
+            }
+        }
+        DEVINST parent = 0;
+        if (CM_Get_Parent(&parent, current, 0) != CR_SUCCESS)
+            break;
+        current = parent;
+    }
+    return false;
+}
+
+bool is_target_device(IMFAttributes *device, uint16_t vid, uint16_t pid,
+                      std::string *out_usb_instance_id)
+{
+    std::string symbolic;
+    if (!get_symbolic_link_utf8(device, &symbolic))
+        return false;
+    return parse_usb_symbolic_link(symbolic, vid, pid, out_usb_instance_id);
 }
 
 // Media Foundation owns the callback after creation. It references only this
@@ -140,6 +279,8 @@ class MfReaderCallback final : public IMFSourceReaderCallback
 struct NativeVideoMode
 {
     IMFMediaType *type;
+    UINT32 width;
+    UINT32 height;
     UINT32 numerator;
     UINT32 denominator;
 };
@@ -161,27 +302,41 @@ std::string video_mode_text(IMFMediaType *type)
            " @" + std::to_string(numerator) + "/" + std::to_string(denominator);
 }
 
-bool is_native_mjpeg(IMFMediaType *type)
+bool is_native_mjpeg(IMFMediaType *type, UINT32 *out_width = nullptr, UINT32 *out_height = nullptr)
 {
     GUID subtype{};
     UINT32 width = 0, height = 0;
-    return SUCCEEDED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) && subtype == MFVideoFormat_MJPG &&
-           SUCCEEDED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height)) &&
-           width == kWidth && height == kHeight;
+    if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_MJPG ||
+        FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height)) || !width || !height)
+        return false;
+    if (out_width)
+        *out_width = width;
+    if (out_height)
+        *out_height = height;
+    return true;
 }
 
-HRESULT check_current_mjpeg(IMFSourceReader *reader)
+HRESULT check_current_mjpeg(IMFSourceReader *reader, uint32_t *out_width, uint32_t *out_height)
 {
     IMFMediaType *current = nullptr;
     HRESULT result = reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current);
-    if (SUCCEEDED(result) && !is_native_mjpeg(current))
+    UINT32 width = 0, height = 0;
+    if (SUCCEEDED(result) && !is_native_mjpeg(current, &width, &height))
         result = MF_E_INVALIDMEDIATYPE;
+    if (SUCCEEDED(result))
+    {
+        if (out_width)
+            *out_width = width;
+        if (out_height)
+            *out_height = height;
+    }
     if (current)
         current->Release();
     return result;
 }
 
-HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
+HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint32_t preferred_height,
+                        uint32_t *out_width, uint32_t *out_height, std::string *error)
 {
     std::vector<NativeVideoMode> modes;
     std::string advertised;
@@ -193,18 +348,18 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
             reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, index, &type);
         if (FAILED(enumeration_result))
             break;
-        // Keep the diagnostic bounded for the public C API's error buffer.
         if (advertised.size() < 240)
         {
             if (!advertised.empty())
                 advertised += ", ";
             advertised += video_mode_text(type);
         }
-        if (is_native_mjpeg(type))
+        UINT32 width = 0, height = 0;
+        if (is_native_mjpeg(type, &width, &height))
         {
             UINT32 numerator = 0, denominator = 0;
             MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &numerator, &denominator);
-            modes.push_back({type, numerator, denominator});
+            modes.push_back({type, width, height, numerator, denominator});
         }
         else
             type->Release();
@@ -213,8 +368,7 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
     {
         if (error)
         {
-            *error = "UVC did not advertise native MJPEG " + std::to_string(kWidth) + "x" +
-                     std::to_string(kHeight) + "; available: " +
+            *error = "UVC did not advertise any native MJPEG mode; available: " +
                      (advertised.empty() ? "none" : advertised);
             if (enumeration_result != MF_E_NO_MORE_TYPES)
                 *error += "; enumeration failed: " + hresult_text(enumeration_result);
@@ -223,11 +377,26 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
                                                         : enumeration_result;
     }
 
-    // Prefer the fastest interval, but try every native type, including duplicate
-    // rates (e.g. VideoInfo/VideoInfo2) and types without a fixed frame-rate field.
+    const bool has_explicit_pref = preferred_width > 0 && preferred_height > 0;
+    auto priority = [&](const NativeVideoMode &mode) -> int
+    {
+        if (has_explicit_pref && mode.width == preferred_width && mode.height == preferred_height)
+            return 3;
+        if (mode.width == kDefaultPreferredWidth && mode.height == kDefaultPreferredHeight)
+            return 2;
+        return 1;
+    };
     std::stable_sort(modes.begin(), modes.end(),
-                     [](const NativeVideoMode &a, const NativeVideoMode &b)
+                     [&](const NativeVideoMode &a, const NativeVideoMode &b)
                      {
+                         const int pa = priority(a);
+                         const int pb = priority(b);
+                         if (pa != pb)
+                             return pa > pb;
+                         const uint64_t area_a = uint64_t(a.width) * a.height;
+                         const uint64_t area_b = uint64_t(b.width) * b.height;
+                         if (area_a != area_b)
+                             return area_a > area_b;
                          const double rate_a =
                              a.denominator ? double(a.numerator) / a.denominator : 0;
                          const double rate_b =
@@ -240,9 +409,6 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
     std::string attempts;
     for (const auto &mode : modes)
     {
-        // Select the camera's compressed output before choosing the reader's
-        // output. SetCurrentMediaType alone can enter decoder negotiation when
-        // Windows has selected an uncompressed default camera format.
         HRESULT native_result = E_NOINTERFACE;
         if (native_reader)
         {
@@ -250,13 +416,15 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
             native_result = native_reader->SetNativeMediaType(
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM, mode.type, &flags);
         }
-        result = SUCCEEDED(native_result) ? check_current_mjpeg(reader) : native_result;
+        result = SUCCEEDED(native_result)
+                     ? check_current_mjpeg(reader, out_width, out_height)
+                     : native_result;
         if (FAILED(result))
         {
             result =
                 reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mode.type);
             if (SUCCEEDED(result))
-                result = check_current_mjpeg(reader);
+                result = check_current_mjpeg(reader, out_width, out_height);
         }
         if (SUCCEEDED(result))
             break;
@@ -264,7 +432,8 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
         {
             if (!attempts.empty())
                 attempts += ", ";
-            attempts += std::to_string(mode.numerator) + "/" + std::to_string(mode.denominator) +
+            attempts += std::to_string(mode.width) + "x" + std::to_string(mode.height) + "@" +
+                        std::to_string(mode.numerator) + "/" + std::to_string(mode.denominator) +
                         "=" + hresult_text(result);
             if (native_reader && FAILED(native_result))
                 attempts += " (native " + hresult_text(native_result) + ")";
@@ -277,7 +446,7 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
     if (FAILED(result) && error)
     {
         *error = "UVC MJPEG mode negotiation failed: " + hresult_text(result) +
-                 "; modes tried (fps): " + attempts;
+                 "; modes tried: " + attempts;
         if (enumeration_result != MF_E_NO_MORE_TYPES)
             *error += "; enumeration failed: " + hresult_text(enumeration_result);
     }
@@ -289,9 +458,15 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, std::string *error)
 
 struct CbVideoSession::Impl
 {
-    explicit Impl(FrameCallback callback_in) : callback(std::move(callback_in)) {}
+    Impl(FrameCallback callback_in, const Options &options_in)
+        : callback(std::move(callback_in)), options(options_in)
+    {
+    }
 
     FrameCallback callback;
+    Options options;
+    uint32_t negotiated_width = kDefaultPreferredWidth;
+    uint32_t negotiated_height = kDefaultPreferredHeight;
 #ifndef _WIN32
     uvc_context_t *context = nullptr;
     uvc_device_t *device = nullptr;
@@ -358,7 +533,7 @@ struct CbVideoSession::Impl
         const bool metadata = cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
 #ifdef __APPLE__
         if (!metadata || !(output.flags & 1U) || !output.timestamp_ns ||
-            output.width != kWidth || output.height != kHeight)
+            !output.width || !output.height)
         {
             std::lock_guard<std::mutex> lock(self->first_mutex);
             self->invalid_metadata = true;
@@ -409,8 +584,8 @@ struct CbVideoSession::Impl
                         if (data && current_length > 0 && !stop_requested.load()) {
                             CbVideoSession::Frame output;
                             output.jpeg.assign(data, data + current_length);
-                            output.width = kWidth;
-                            output.height = kHeight;
+                            output.width = negotiated_width;
+                            output.height = negotiated_height;
                             cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
                             if (callback) callback(std::move(output));
                         }
@@ -472,14 +647,85 @@ struct CbVideoSession::Impl
             return false;
         }
 
-        IMFActivate *selected = nullptr;
+        const uint16_t vid = effective_vid(options.vendor_id);
+        const uint16_t pid = effective_pid(options.product_id);
+        const auto enumerated = CbTransport::enumerate(vid, pid);
+        DEVINST target_parent_devinst = 0;
+        std::string target_serial;
+        bool has_target_desc = false;
+        if (!options.device_id.empty())
+        {
+            for (const auto &desc : enumerated)
+            {
+                if (selector_matches_desc(desc, options.device_id))
+                {
+                    target_parent_devinst = static_cast<DEVINST>(desc.platform_id);
+                    target_serial = desc.serial;
+                    has_target_desc = true;
+                    break;
+                }
+            }
+        }
+
+        std::vector<IMFActivate *> candidates;
+        std::vector<IMFActivate *> matched;
         for (UINT32 i = 0; i < count; ++i)
         {
-            if (is_target_device(devices[i]))
+            std::string usb_instance;
+            if (!is_target_device(devices[i], vid, pid, &usb_instance))
+                continue;
+            candidates.push_back(devices[i]);
+            if (options.device_id.empty())
             {
-                selected = devices[i];
+                matched.push_back(devices[i]);
+                continue;
+            }
+            DEVINST parent_devinst = 0;
+            std::string parent_serial;
+            (void)resolve_mf_parent_identity(usb_instance, &parent_devinst, &parent_serial);
+            bool is_match = false;
+            if (has_target_desc && target_parent_devinst && parent_devinst == target_parent_devinst)
+                is_match = true;
+            else if (!parent_serial.empty())
+            {
+                const std::string want = lowercase_ascii(trim_ascii(options.device_id));
+                const std::string serial_l = lowercase_ascii(parent_serial);
+                if (serial_l == want ||
+                    (want.rfind("serial:", 0) == 0 && serial_l == want.substr(7)) ||
+                    (!target_serial.empty() && serial_l == lowercase_ascii(target_serial)))
+                    is_match = true;
+            }
+            if (is_match)
+                matched.push_back(devices[i]);
+        }
+
+        IMFActivate *selected = nullptr;
+        std::string selection_error;
+        if (options.device_id.empty())
+        {
+            if (matched.size() > 1)
+                selection_error = "Multiple CamBold UVC cameras found; specify device_id or host "
+                                  "via cb_video_open_ex()";
+            else if (matched.size() == 1)
+            {
+                selected = matched.front();
                 selected->AddRef();
-                break;
+            }
+        }
+        else
+        {
+            if (matched.size() > 1)
+                selection_error =
+                    "Ambiguous device_id matches multiple CamBold UVC cameras; use USB location";
+            else if (matched.size() == 1)
+            {
+                selected = matched.front();
+                selected->AddRef();
+            }
+            else if (!candidates.empty())
+            {
+                selection_error = "Requested CamBold UVC camera (" + options.device_id +
+                                  ") not found";
             }
         }
         for (UINT32 i = 0; i < count; ++i)
@@ -488,7 +734,10 @@ struct CbVideoSession::Impl
         if (!selected)
         {
             if (error)
-                *error = "CamBold UVC camera (USB 2207:0019) not found";
+                *error = !selection_error.empty()
+                             ? selection_error
+                             : ("CamBold UVC camera (USB " + format_vid_pid(vid, pid) +
+                                ") not found");
             MFShutdown();
             mf_initialized = false;
             if (com_initialized)
@@ -533,7 +782,8 @@ struct CbVideoSession::Impl
             return false;
         }
 
-        result = configure_mjpeg(reader, error);
+        result = configure_mjpeg(reader, options.preferred_width, options.preferred_height,
+                                 &negotiated_width, &negotiated_height, error);
         if (SUCCEEDED(result))
         {
             result = reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
@@ -570,8 +820,10 @@ struct CbVideoSession::Impl
             return true;
 
 #ifndef _WIN32
+        const uint16_t vid = effective_vid(options.vendor_id);
+        const uint16_t pid = effective_pid(options.product_id);
 #ifdef __APPLE__
-        macos_capture = CbMacUsbCapture::acquire(true, error);
+        macos_capture = CbMacUsbCapture::acquire(options.device_id, vid, pid, true, error);
         if (!macos_capture)
             return false;
 #endif
@@ -585,12 +837,84 @@ struct CbVideoSession::Impl
             return false;
         }
 
-        result = uvc_find_device(context, &device, kVid, kPid, nullptr);
-        if (result < 0)
+        int target_bus = -1;
+        int target_addr = -1;
+        std::string target_serial;
+        if (!options.device_id.empty())
+        {
+            for (const auto &desc : CbTransport::enumerate(vid, pid))
+            {
+                if (selector_matches_desc(desc, options.device_id))
+                {
+                    target_bus = desc.bus_number;
+                    target_addr = desc.device_address;
+                    target_serial = desc.serial;
+                    break;
+                }
+            }
+        }
+
+        uvc_device_t **dev_list = nullptr;
+        result = uvc_get_device_list(context, &dev_list);
+        if (result < 0 || !dev_list)
         {
             if (error)
-                *error =
-                    std::string("UVC camera ") + "2207:0019 not found: " + uvc_error_text(result);
+                *error = std::string("uvc_get_device_list: ") + uvc_error_text(result);
+            close_uvc_locked();
+            return false;
+        }
+
+        std::vector<uvc_device_t *> matched;
+        for (size_t i = 0; dev_list[i] != nullptr; ++i)
+        {
+            uvc_device_descriptor_t *desc = nullptr;
+            if (uvc_get_device_descriptor(dev_list[i], &desc) != UVC_SUCCESS || !desc)
+                continue;
+            const bool id_match = (desc->idVendor == vid && desc->idProduct == pid);
+            std::string dev_serial = desc->serialNumber ? desc->serialNumber : "";
+            uvc_free_device_descriptor(desc);
+            if (!id_match)
+                continue;
+            if (options.device_id.empty())
+            {
+                matched.push_back(dev_list[i]);
+                continue;
+            }
+            const int bus = uvc_get_bus_number(dev_list[i]);
+            const int addr = uvc_get_device_address(dev_list[i]);
+            bool ok = false;
+            if (target_bus >= 0 && bus == target_bus && addr == target_addr)
+                ok = true;
+            else if (!dev_serial.empty())
+            {
+                const std::string want = lowercase_ascii(trim_ascii(options.device_id));
+                const std::string serial_l = lowercase_ascii(dev_serial);
+                if (serial_l == want ||
+                    (want.rfind("serial:", 0) == 0 && serial_l == want.substr(7)) ||
+                    (!target_serial.empty() && serial_l == lowercase_ascii(target_serial)))
+                    ok = true;
+            }
+            if (ok)
+                matched.push_back(dev_list[i]);
+        }
+
+        if (matched.size() == 1)
+        {
+            device = matched.front();
+            uvc_ref_device(device);
+        }
+        uvc_free_device_list(dev_list, 1);
+
+        if (!device)
+        {
+            if (error)
+            {
+                if (matched.size() > 1)
+                    *error = "Multiple CamBold UVC cameras found; specify device_id or host via "
+                             "cb_video_open_ex()";
+                else
+                    *error = "UVC camera " + format_vid_pid(vid, pid) + " not found";
+            }
             close_uvc_locked();
             return false;
         }
@@ -615,8 +939,58 @@ struct CbVideoSession::Impl
             return false;
         }
 
-        result = uvc_get_stream_ctrl_format_size(handle, &stream_ctrl, UVC_FRAME_FORMAT_MJPEG,
-                                                 kWidth, kHeight, 0);
+        struct UvcMode
+        {
+            uint32_t width;
+            uint32_t height;
+        };
+        std::vector<UvcMode> uvc_modes;
+        for (const uvc_format_desc_t *fmt = uvc_get_format_descs(handle); fmt != nullptr;
+             fmt = fmt->next)
+        {
+            if (fmt->bDescriptorSubtype != UVC_VS_FORMAT_MJPEG)
+                continue;
+            for (const uvc_frame_desc_t *frm = fmt->frame_descs; frm != nullptr; frm = frm->next)
+            {
+                if (frm->wWidth > 0 && frm->wHeight > 0)
+                    uvc_modes.push_back({frm->wWidth, frm->wHeight});
+            }
+        }
+        if (uvc_modes.empty())
+            uvc_modes.push_back({kDefaultPreferredWidth, kDefaultPreferredHeight});
+        const bool has_explicit_pref = options.preferred_width > 0 && options.preferred_height > 0;
+        auto mode_priority = [&](const UvcMode &m) -> int
+        {
+            if (has_explicit_pref && m.width == options.preferred_width &&
+                m.height == options.preferred_height)
+                return 3;
+            if (m.width == kDefaultPreferredWidth && m.height == kDefaultPreferredHeight)
+                return 2;
+            return 1;
+        };
+        std::stable_sort(uvc_modes.begin(), uvc_modes.end(),
+                         [&](const UvcMode &a, const UvcMode &b)
+                         {
+                             const int pa = mode_priority(a);
+                             const int pb = mode_priority(b);
+                             if (pa != pb)
+                                 return pa > pb;
+                             return uint64_t(a.width) * a.height > uint64_t(b.width) * b.height;
+                         });
+
+        result = UVC_ERROR_INVALID_MODE;
+        for (const auto &m : uvc_modes)
+        {
+            result = uvc_get_stream_ctrl_format_size(handle, &stream_ctrl, UVC_FRAME_FORMAT_MJPEG,
+                                                     static_cast<int>(m.width),
+                                                     static_cast<int>(m.height), 0);
+            if (result >= 0)
+            {
+                negotiated_width = m.width;
+                negotiated_height = m.height;
+                break;
+            }
+        }
         if (result < 0)
         {
             if (error)
@@ -720,7 +1094,15 @@ struct CbVideoSession::Impl
     }
 };
 
-CbVideoSession::CbVideoSession(FrameCallback callback) : impl_(new Impl(std::move(callback))) {}
+CbVideoSession::CbVideoSession(FrameCallback callback)
+    : impl_(new Impl(std::move(callback), Options{}))
+{
+}
+
+CbVideoSession::CbVideoSession(FrameCallback callback, const Options &options)
+    : impl_(new Impl(std::move(callback), options))
+{
+}
 
 CbVideoSession::~CbVideoSession()
 {

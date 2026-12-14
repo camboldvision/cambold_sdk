@@ -1,10 +1,12 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "cb_macos_usb_capture.hpp"
+#include "cb_transport.hpp"
 
 #include <libusb.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <mutex>
 #include <vector>
 
@@ -22,6 +24,11 @@ struct CbMacUsbCapture::Device
     libusb_context *context = nullptr;
     libusb_device_handle *handle = nullptr;
     int control_interface = -1;
+    uint16_t vendor_id = 0;
+    uint16_t product_id = 0;
+    uint8_t bus_number = 0;
+    uint8_t device_address = 0;
+    std::string device_id;
     size_t users = 0;
     bool captured = false;
     bool disconnected = false;
@@ -55,7 +62,8 @@ struct CbMacUsbCapture::Device
         return !disconnected;
     }
 
-    bool open(bool required, std::string *error)
+    bool open(const std::string &requested_id, uint16_t vid_in, uint16_t pid_in, bool required,
+              std::string *error)
     {
         auto fail = [error](const std::string &message)
         {
@@ -63,6 +71,32 @@ struct CbMacUsbCapture::Device
                 *error = message;
             return false;
         };
+        const uint16_t vid = vid_in ? vid_in : 0x2207u;
+        const uint16_t pid = pid_in ? pid_in : 0x0019u;
+        int target_bus = -1;
+        int target_addr = -1;
+        if (!requested_id.empty())
+        {
+            auto lower = [](std::string text)
+            {
+                std::transform(text.begin(), text.end(), text.begin(),
+                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+                return text;
+            };
+            const std::string want = lower(requested_id);
+            for (const auto &desc : CbTransport::enumerate(vid, pid))
+            {
+                if (lower(desc.id) == want || (!desc.serial.empty() && lower(desc.serial) == want) ||
+                    lower(desc.location) == want)
+                {
+                    target_bus = desc.bus_number;
+                    target_addr = desc.device_address;
+                    device_id = desc.id;
+                    break;
+                }
+            }
+        }
+
         int rc = libusb_init(&context);
         if (rc != LIBUSB_SUCCESS)
             return fail(usb_error("macOS USB capture initialization", rc));
@@ -76,20 +110,28 @@ struct CbMacUsbCapture::Device
         for (ssize_t i = 0; i < count; ++i)
         {
             libusb_device_descriptor descriptor{};
-            if (libusb_get_device_descriptor(list[i], &descriptor) == LIBUSB_SUCCESS &&
-                descriptor.idVendor == 0x2207 && descriptor.idProduct == 0x0019)
-            {
-                selected = list[i];
-                ++matches;
-            }
+            if (libusb_get_device_descriptor(list[i], &descriptor) != LIBUSB_SUCCESS ||
+                descriptor.idVendor != vid || descriptor.idProduct != pid)
+                continue;
+            if (target_bus >= 0 &&
+                (libusb_get_bus_number(list[i]) != target_bus ||
+                 libusb_get_device_address(list[i]) != target_addr))
+                continue;
+            selected = list[i];
+            ++matches;
         }
         if (matches != 1)
         {
             libusb_free_device_list(list, 1);
             if (matches > 1)
-                return fail("Multiple CamBold USB cameras found; connect only one camera");
-            return required ? fail("CamBold USB camera (2207:0019) not found") : false;
+                return fail("Multiple CamBold USB cameras found; select a device_id via "
+                            "cb_enumerate_devices()/cb_open_ex() or connect only one camera");
+            return required ? fail("CamBold USB camera not found") : false;
         }
+        vendor_id = vid;
+        product_id = pid;
+        bus_number = libusb_get_bus_number(selected);
+        device_address = libusb_get_device_address(selected);
 
         libusb_config_descriptor *config = nullptr;
         rc = libusb_get_active_config_descriptor(selected, &config);
@@ -136,7 +178,9 @@ CbMacUsbCapture::Registry &CbMacUsbCapture::registry()
     return instance;
 }
 
-std::shared_ptr<CbMacUsbCapture> CbMacUsbCapture::acquire(bool required, std::string *error)
+std::shared_ptr<CbMacUsbCapture> CbMacUsbCapture::acquire(const std::string &device_id,
+                                                          uint16_t vendor_id, uint16_t product_id,
+                                                          bool required, std::string *error)
 {
     if (error)
         error->clear();
@@ -148,6 +192,8 @@ std::shared_ptr<CbMacUsbCapture> CbMacUsbCapture::acquire(bool required, std::st
         return {};
     }
 
+    const uint16_t vid = vendor_id ? vendor_id : 0x2207u;
+    const uint16_t pid = product_id ? product_id : 0x0019u;
     auto lease = std::shared_ptr<CbMacUsbCapture>(new CbMacUsbCapture());
     auto &state = registry();
     std::lock_guard<std::mutex> lock(state.mutex);
@@ -155,12 +201,16 @@ std::shared_ptr<CbMacUsbCapture> CbMacUsbCapture::acquire(bool required, std::st
     {
         if (!device->connected())
             continue;
+        if (device->vendor_id != vid || device->product_id != pid)
+            continue;
+        if (!device_id.empty() && device->device_id != device_id)
+            continue;
         ++device->users;
         lease->device_ = device.get();
         return lease;
     }
     auto device = std::make_unique<Device>();
-    if (!device->open(required, error))
+    if (!device->open(device_id, vid, pid, required, error))
         return {};
     state.devices.push_back(std::move(device));
     lease->device_ = state.devices.back().get();

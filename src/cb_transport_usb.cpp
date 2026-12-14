@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "cb_transport.hpp"
+#include "cb_sdk.h"
 
 #include <libusb.h>
+#include <unordered_map>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -28,9 +30,88 @@ namespace
 constexpr uint16_t kCameraVid = 0x2207;
 constexpr uint16_t kCameraPid = 0x0019;
 
-bool is_camera(const libusb_device_descriptor &descriptor)
+uint16_t effective_vid(uint16_t vid)
 {
-    return descriptor.idVendor == kCameraVid && descriptor.idProduct == kCameraPid;
+    return vid ? vid : kCameraVid;
+}
+
+uint16_t effective_pid(uint16_t pid)
+{
+    return pid ? pid : kCameraPid;
+}
+
+bool is_camera(const libusb_device_descriptor &descriptor, uint16_t vid = 0, uint16_t pid = 0)
+{
+    return descriptor.idVendor == effective_vid(vid) &&
+           descriptor.idProduct == effective_pid(pid);
+}
+
+std::string lowercase_ascii(std::string value)
+{
+    std::transform(value.begin(), value.end(), value.begin(),
+                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
+    return value;
+}
+
+std::string trim_ascii(const std::string &value)
+{
+    size_t begin = 0;
+    while (begin < value.size() && std::isspace(static_cast<unsigned char>(value[begin])))
+        ++begin;
+    size_t end = value.size();
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1])))
+        --end;
+    return value.substr(begin, end - begin);
+}
+
+std::string format_usb_location(libusb_device *device)
+{
+    const unsigned bus = libusb_get_bus_number(device);
+    uint8_t ports[8]{};
+    const int depth = libusb_get_port_numbers(device, ports, static_cast<int>(sizeof(ports)));
+    std::ostringstream out;
+    out << "usb-" << bus;
+    if (depth > 0)
+    {
+        out << '-';
+        for (int i = 0; i < depth; ++i)
+        {
+            if (i > 0)
+                out << '.';
+            out << static_cast<unsigned>(ports[i]);
+        }
+    }
+    else
+    {
+        out << ":addr" << static_cast<unsigned>(libusb_get_device_address(device));
+    }
+    return out.str();
+}
+
+bool matches_device_selector(const CbDeviceDescriptor &desc, const std::string &selector)
+{
+    if (selector.empty())
+        return true;
+    std::string target = lowercase_ascii(trim_ascii(selector));
+    auto strip_prefix = [](const std::string &text, const char *prefix) -> std::string
+    {
+        const size_t len = std::strlen(prefix);
+        if (text.size() > len && text.compare(0, len, prefix) == 0)
+            return text.substr(len);
+        return text;
+    };
+    const std::string stripped_serial = strip_prefix(target, "serial:");
+    const std::string stripped_usb = strip_prefix(target, "usb:");
+    const std::string id_l = lowercase_ascii(desc.id);
+    const std::string serial_l = lowercase_ascii(desc.serial);
+    const std::string loc_l = lowercase_ascii(desc.location);
+    if (!id_l.empty() && (target == id_l || stripped_serial == id_l || stripped_usb == id_l))
+        return true;
+    if (!serial_l.empty() && (target == serial_l || stripped_serial == serial_l))
+        return true;
+    if (!loc_l.empty() && (target == loc_l || stripped_usb == loc_l))
+        return true;
+    return false;
 }
 
 struct Candidate
@@ -44,6 +125,7 @@ struct Candidate
 struct DeviceCandidates
 {
     libusb_device *device = nullptr;
+    CbDeviceDescriptor descriptor;
     std::vector<Candidate> interfaces;
 };
 
@@ -238,12 +320,65 @@ bool find_winusb_path(DEVINST device_instance, uint16_t vid, uint16_t pid, int i
     return found;
 }
 
-bool open_winusb_interface(libusb_device *device, int interface_number, void **file_out,
-                           void **handle_out, std::string *device_name, std::string *error)
+std::string read_win32_device_serial(DEVINST device_instance)
+{
+    if (!device_instance)
+        return {};
+    char instance_id[512]{};
+    if (CM_Get_Device_IDA(device_instance, instance_id, sizeof(instance_id), 0) != CR_SUCCESS)
+        return {};
+    std::string text(instance_id);
+    const auto slash = text.rfind('\\');
+    if (slash == std::string::npos || slash + 1 >= text.size())
+        return {};
+    std::string serial = trim_ascii(text.substr(slash + 1));
+    if (serial.find('&') != std::string::npos)
+        return {};
+    return serial;
+}
+
+std::string read_win32_device_property(DEVINST device_instance, ULONG property)
+{
+    if (!device_instance)
+        return {};
+    char buffer[256]{};
+    ULONG size = sizeof(buffer);
+    if (CM_Get_DevNode_Registry_PropertyA(device_instance, property, nullptr, buffer, &size, 0) !=
+        CR_SUCCESS)
+        return {};
+    buffer[sizeof(buffer) - 1] = '\0';
+    return trim_ascii(buffer);
+}
+
+std::string read_win32_bus_reported_name(DEVINST device_instance)
+{
+    if (!device_instance)
+        return {};
+    static const DEVPROPKEY kBusReportedDeviceDesc = {
+        {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 4};
+    DEVPROPTYPE prop_type = 0;
+    wchar_t wide[256]{};
+    ULONG size = sizeof(wide);
+    if (CM_Get_DevNode_PropertyW(device_instance, &kBusReportedDeviceDesc, &prop_type,
+                                 reinterpret_cast<PBYTE>(wide), &size, 0) != CR_SUCCESS ||
+        prop_type != DEVPROP_TYPE_STRING)
+        return {};
+    wide[(sizeof(wide) / sizeof(wide[0])) - 1] = L'\0';
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1)
+        return {};
+    std::string utf8(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, &utf8[0], needed, nullptr, nullptr);
+    return trim_ascii(utf8);
+}
+
+bool open_winusb_interface(libusb_device *device, int interface_number, uint16_t vid, uint16_t pid,
+                           void **file_out, void **handle_out, std::string *device_name,
+                           std::string *device_serial, std::string *error)
 {
     libusb_device_descriptor descriptor{};
     if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS ||
-        !is_camera(descriptor))
+        !is_camera(descriptor, vid, pid))
     {
         if (error)
             *error = "USB device is not a supported CamBold camera";
@@ -284,16 +419,21 @@ bool open_winusb_interface(libusb_device *device, int interface_number, void **f
     }
     *file_out = file;
     *handle_out = handle;
-    *device_name =
-        read_product_name(descriptor.iProduct,
-                          [handle](uint8_t index, uint16_t language, unsigned char *bytes, int size)
-                          {
-                              ULONG count = 0;
-                              return WinUsb_GetDescriptor(handle, LIBUSB_DT_STRING, index, language,
-                                                          bytes, ULONG(size), &count)
-                                         ? int(count)
-                                         : -1;
-                          });
+    auto read_desc = [handle](uint8_t index, uint16_t language, unsigned char *bytes, int size)
+    {
+        ULONG count = 0;
+        return WinUsb_GetDescriptor(handle, LIBUSB_DT_STRING, index, language, bytes, ULONG(size),
+                                    &count)
+                   ? int(count)
+                   : -1;
+    };
+    *device_name = read_product_name(descriptor.iProduct, read_desc);
+    if (device_serial)
+    {
+        std::string serial = read_product_name(descriptor.iSerialNumber, read_desc);
+        if (!serial.empty())
+            *device_serial = std::move(serial);
+    }
     return true;
 }
 
@@ -386,9 +526,172 @@ struct CbTransport::WinUsbRead
 };
 #endif
 
-std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, bool control,
+namespace
+{
+
+void populate_device_descriptor(libusb_device *device, const libusb_device_descriptor &usb_desc,
+                                const libusb_config_descriptor *config,
+                                CbDeviceDescriptor *out_desc,
+                                std::vector<Candidate> *out_interfaces)
+{
+    CbDeviceDescriptor desc;
+    desc.backend = CB_BACKEND_USB;
+    desc.vendor_id = usb_desc.idVendor;
+    desc.product_id = usb_desc.idProduct;
+    desc.bus_number = libusb_get_bus_number(device);
+    desc.device_address = libusb_get_device_address(device);
+    desc.location = format_usb_location(device);
+
+    if (config)
+    {
+        size_t bulk_count = 0;
+        for (uint8_t i = 0; i < config->bNumInterfaces; ++i)
+        {
+            const libusb_interface &intf = config->interface[i];
+            for (int a = 0; a < intf.num_altsetting; ++a)
+            {
+                const libusb_interface_descriptor &alt = intf.altsetting[a];
+                if (alt.bInterfaceClass == LIBUSB_CLASS_VIDEO)
+                {
+                    desc.flags |= CB_DEVICE_FLAG_HAS_VIDEO;
+                    break;
+                }
+                if (alt.bInterfaceClass != LIBUSB_CLASS_VENDOR_SPEC)
+                    continue;
+                uint8_t endpoint_in = 0;
+                uint8_t endpoint_out = 0;
+                if (!find_endpoints(alt, &endpoint_in, &endpoint_out))
+                    continue;
+                ++bulk_count;
+                if (out_interfaces)
+                    out_interfaces->push_back(
+                        {device, alt.bInterfaceNumber, endpoint_in, endpoint_out});
+                break;
+            }
+        }
+        if (bulk_count >= 1)
+            desc.flags |= CB_DEVICE_FLAG_HAS_DEBUG;
+        if (bulk_count >= 2)
+            desc.flags |= CB_DEVICE_FLAG_HAS_CONTROL;
+    }
+
+#ifdef _WIN32
+    const auto devinst = static_cast<DEVINST>(libusb_get_session_data(device));
+    desc.platform_id = static_cast<uint64_t>(devinst);
+    desc.serial = read_win32_device_serial(devinst);
+    desc.product = read_win32_bus_reported_name(devinst);
+    if (desc.product.empty())
+    {
+        std::string friendly = read_win32_device_property(devinst, CM_DRP_FRIENDLYNAME);
+        if (!friendly.empty() && lowercase_ascii(friendly) != "usb composite device")
+            desc.product = std::move(friendly);
+    }
+#else
+    libusb_device_handle *probe = nullptr;
+    if (libusb_open(device, &probe) == LIBUSB_SUCCESS && probe)
+    {
+        auto read_desc = [probe](uint8_t index, uint16_t language, unsigned char *bytes, int size)
+        { return libusb_get_string_descriptor(probe, index, language, bytes, size); };
+        desc.product = read_product_name(usb_desc.iProduct, read_desc);
+        desc.serial = read_product_name(usb_desc.iSerialNumber, read_desc);
+        libusb_close(probe);
+    }
+#endif
+    if (desc.product.empty())
+        desc.product = "CamBold";
+    if (out_desc)
+        *out_desc = std::move(desc);
+}
+
+void assign_canonical_ids(std::vector<CbDeviceDescriptor> *list)
+{
+    if (!list)
+        return;
+    std::unordered_map<std::string, size_t> serial_counts;
+    for (const auto &item : *list)
+    {
+        if (!item.serial.empty())
+            ++serial_counts[lowercase_ascii(item.serial)];
+    }
+    for (auto &item : *list)
+    {
+        if (!item.serial.empty() && serial_counts[lowercase_ascii(item.serial)] == 1)
+            item.id = item.serial;
+        else
+            item.id = item.location;
+    }
+}
+
+void assign_canonical_ids(std::vector<DeviceCandidates> *list)
+{
+    if (!list)
+        return;
+    std::unordered_map<std::string, size_t> serial_counts;
+    for (const auto &item : *list)
+    {
+        if (!item.descriptor.serial.empty())
+            ++serial_counts[lowercase_ascii(item.descriptor.serial)];
+    }
+    for (auto &item : *list)
+    {
+        if (!item.descriptor.serial.empty() &&
+            serial_counts[lowercase_ascii(item.descriptor.serial)] == 1)
+            item.descriptor.id = item.descriptor.serial;
+        else
+            item.descriptor.id = item.descriptor.location;
+    }
+}
+
+} // namespace
+
+std::vector<CbDeviceDescriptor> CbTransport::enumerate(uint16_t vendor_id, uint16_t product_id)
+{
+    std::vector<CbDeviceDescriptor> result;
+    libusb_context *context = nullptr;
+    if (libusb_init(&context) != LIBUSB_SUCCESS || !context)
+        return result;
+
+    libusb_device **list = nullptr;
+    const ssize_t count = libusb_get_device_list(context, &list);
+    if (count >= 0)
+    {
+        for (ssize_t n = 0; n < count; ++n)
+        {
+            libusb_device *device = list[n];
+            libusb_device_descriptor usb_desc{};
+            if (libusb_get_device_descriptor(device, &usb_desc) != LIBUSB_SUCCESS ||
+                !is_camera(usb_desc, vendor_id, product_id))
+                continue;
+            libusb_config_descriptor *config = nullptr;
+            (void)libusb_get_config_descriptor(device, 0, &config);
+            CbDeviceDescriptor desc;
+            populate_device_descriptor(device, usb_desc, config, &desc, nullptr);
+            if (config)
+                libusb_free_config_descriptor(config);
+            result.push_back(std::move(desc));
+        }
+        libusb_free_device_list(list, 1);
+    }
+    libusb_exit(context);
+    assign_canonical_ids(&result);
+    std::sort(result.begin(), result.end(),
+              [](const CbDeviceDescriptor &a, const CbDeviceDescriptor &b)
+              {
+                  if (a.location != b.location)
+                      return a.location < b.location;
+                  return a.id < b.id;
+              });
+    return result;
+}
+
+std::unique_ptr<CbTransport> CbTransport::open(const CbTransportOpenOptions &options,
                                                std::string *error)
 {
+    const std::string &requested = options.requested_port;
+    const bool control = options.control;
+    const uint16_t vid = effective_vid(options.vendor_id);
+    const uint16_t pid = effective_pid(options.product_id);
+
     auto fail = [&](const std::string &message) -> std::unique_ptr<CbTransport>
     {
         if (error)
@@ -398,10 +701,9 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
 
     auto port = std::unique_ptr<CbTransport>(new CbTransport());
 #ifdef __APPLE__
-    // Capture before claiming either bulk interface. macOS capture terminates
-    // existing USB clients, so capturing when preview starts would break them.
     std::string capture_error;
-    port->macos_capture_ = CbMacUsbCapture::acquire(false, &capture_error);
+    port->macos_capture_ =
+        CbMacUsbCapture::acquire(options.device_id, vid, pid, false, &capture_error);
     if (!capture_error.empty())
         return fail(capture_error);
 #endif
@@ -421,7 +723,7 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
         libusb_device *device = list[n];
         libusb_device_descriptor descriptor{};
         if (libusb_get_device_descriptor(device, &descriptor) != LIBUSB_SUCCESS ||
-            !is_camera(descriptor))
+            !is_camera(descriptor, vid, pid))
             continue;
         ++camera_count;
 
@@ -431,25 +733,8 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
 
         DeviceCandidates group;
         group.device = device;
-        for (uint8_t i = 0; i < config->bNumInterfaces; ++i)
-        {
-            const libusb_interface &intf = config->interface[i];
-            for (int a = 0; a < intf.num_altsetting; ++a)
-            {
-                const libusb_interface_descriptor &alt = intf.altsetting[a];
-                /* f_serial is intentionally vendor-specific (0xff), so it
-                 * cannot be confused with UVC, MTP, or the remaining ACM. */
-                if (alt.bInterfaceClass != LIBUSB_CLASS_VENDOR_SPEC)
-                    continue;
-                uint8_t endpoint_in = 0;
-                uint8_t endpoint_out = 0;
-                if (!find_endpoints(alt, &endpoint_in, &endpoint_out))
-                    continue;
-                group.interfaces.push_back(
-                    {device, alt.bInterfaceNumber, endpoint_in, endpoint_out});
-                break;
-            }
-        }
+        populate_device_descriptor(device, descriptor, config, &group.descriptor,
+                                   &group.interfaces);
         libusb_free_config_descriptor(config);
         if (group.interfaces.size() >= 2)
         {
@@ -460,27 +745,47 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
         }
     }
 
-    // The public API currently has no physical-camera selector. Do not let
-    // independently opened control/debug channels choose different cameras.
-    if (camera_count > 1)
+    assign_canonical_ids(&devices);
+
+    const DeviceCandidates *chosen_device = nullptr;
+    if (!options.device_id.empty())
     {
-        libusb_free_device_list(list, 1);
-        return fail("Multiple CamBold USB cameras found; connect only one camera");
+        size_t matches = 0;
+        for (const auto &item : devices)
+        {
+            if (matches_device_selector(item.descriptor, options.device_id))
+            {
+                chosen_device = &item;
+                ++matches;
+            }
+        }
+        if (matches > 1)
+        {
+            libusb_free_device_list(list, 1);
+            return fail("Ambiguous device_id matches multiple CamBold cameras; use USB location");
+        }
+        if (!chosen_device)
+        {
+            libusb_free_device_list(list, 1);
+            return fail(std::string{});
+        }
+    }
+    else
+    {
+        if (camera_count > 1)
+        {
+            libusb_free_device_list(list, 1);
+            return fail("Multiple CamBold USB cameras found; select a device_id via "
+                        "cb_enumerate_devices()/cb_open_ex() or connect only one camera");
+        }
+        if (devices.empty())
+        {
+            libusb_free_device_list(list, 1);
+            return fail(std::string{});
+        }
+        chosen_device = &devices.front();
     }
 
-    if (devices.empty())
-    {
-        libusb_free_device_list(list, 1);
-        /* A disconnected camera is a normal polling state, not an error to
-         * deliver on every reconnect attempt. */
-        return fail(std::string{});
-    }
-
-    /* A product gadget has gser.0 followed by gser.1. Use the two interfaces
-     * of the selected CamBold device and the role-specific index; this also
-     * works if the host assigned a different USB interface number after a
-     * reconnect. */
-    const DeviceCandidates *chosen_device = &devices.front();
     size_t chosen_index = control ? 1u : 0u;
     for (size_t i = 0; i < chosen_device->interfaces.size(); ++i)
     {
@@ -496,12 +801,15 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
         return fail("camera bulk interface index is unavailable");
     }
     const Candidate candidate = chosen_device->interfaces[chosen_index];
+    const CbDeviceDescriptor selected_desc = chosen_device->descriptor;
 
 #ifdef _WIN32
     {
         std::string native_error;
-        if (open_winusb_interface(candidate.device, candidate.interface_number, &port->winusb_file_,
-                                  &port->winusb_handle_, &port->device_name_, &native_error))
+        std::string serial = selected_desc.serial;
+        if (open_winusb_interface(candidate.device, candidate.interface_number, vid, pid,
+                                  &port->winusb_file_, &port->winusb_handle_, &port->device_name_,
+                                  &serial, &native_error))
         {
             libusb_free_device_list(list, 1);
             libusb_exit(port->context_);
@@ -509,6 +817,17 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
             port->interface_number_ = candidate.interface_number;
             port->endpoint_in_ = candidate.endpoint_in;
             port->endpoint_out_ = candidate.endpoint_out;
+            port->vendor_id_ = selected_desc.vendor_id;
+            port->product_id_ = selected_desc.product_id;
+            port->bus_number_ = selected_desc.bus_number;
+            port->device_address_ = selected_desc.device_address;
+            port->device_serial_ = serial;
+            port->device_location_ = selected_desc.location;
+            port->device_id_ = !selected_desc.id.empty()
+                                   ? selected_desc.id
+                                   : (!serial.empty() ? serial : selected_desc.location);
+            if (port->device_name_.empty())
+                port->device_name_ = selected_desc.product;
             port->name_ = control ? "bulk-control" : "bulk-debug";
             return port;
         }
@@ -520,9 +839,6 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
     if (rc != LIBUSB_SUCCESS)
         return fail(usb_error(rc, "libusb_open"));
 
-    /* On Linux, auto-detach handles a stale generic USB-serial binding.
-     * On macOS the shared lease owns device capture; individual vendor
-     * interfaces must not detach or reattach the composite device. */
 #if defined(__linux__)
     (void)libusb_set_auto_detach_kernel_driver(port->handle_, 1);
 #endif
@@ -533,16 +849,33 @@ std::unique_ptr<CbTransport> CbTransport::open(const std::string &requested, boo
         return fail(usb_error(rc, "libusb_claim_interface"));
     }
 
+    std::string serial = selected_desc.serial;
     libusb_device_descriptor descriptor{};
     if (libusb_get_device_descriptor(libusb_get_device(port->handle_), &descriptor) ==
         LIBUSB_SUCCESS)
-        port->device_name_ = read_product_name(
-            descriptor.iProduct, [handle = port->handle_](uint8_t index, uint16_t language,
-                                                          unsigned char *bytes, int size)
-            { return libusb_get_string_descriptor(handle, index, language, bytes, size); });
+    {
+        auto read_desc = [handle = port->handle_](uint8_t index, uint16_t language,
+                                                  unsigned char *bytes, int size)
+        { return libusb_get_string_descriptor(handle, index, language, bytes, size); };
+        port->device_name_ = read_product_name(descriptor.iProduct, read_desc);
+        std::string usb_serial = read_product_name(descriptor.iSerialNumber, read_desc);
+        if (!usb_serial.empty())
+            serial = std::move(usb_serial);
+    }
+    if (port->device_name_.empty())
+        port->device_name_ = selected_desc.product;
     port->interface_number_ = candidate.interface_number;
     port->endpoint_in_ = candidate.endpoint_in;
     port->endpoint_out_ = candidate.endpoint_out;
+    port->vendor_id_ = selected_desc.vendor_id;
+    port->product_id_ = selected_desc.product_id;
+    port->bus_number_ = selected_desc.bus_number;
+    port->device_address_ = selected_desc.device_address;
+    port->device_serial_ = serial;
+    port->device_location_ = selected_desc.location;
+    port->device_id_ = !selected_desc.id.empty()
+                           ? selected_desc.id
+                           : (!serial.empty() ? serial : selected_desc.location);
     port->name_ = control ? "bulk-control" : "bulk-debug";
     return port;
 }

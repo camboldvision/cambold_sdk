@@ -38,9 +38,12 @@ class Scene
     std::optional<svio::Json> map_feedback_;
     std::uint64_t map_sync_ = 0, map_sample_ = 0;
     std::size_t map_points_ = 0;
-    std::map<std::uint64_t, std::size_t> map_nodes_;
+    std::map<std::uint64_t, std::array<std::size_t, 2>> map_nodes_;
     std::map<std::uint64_t, svio::KeyframePose> map_poses_;
+    // One update per keyframe merges its pose and independently changed clouds.
     std::map<std::uint64_t, svio::Json> map_changes_;
+    void map_pose_change(const svio::KeyframePose &);
+    void map_erase_change(std::uint64_t);
     bool map_reset_pending_ = false;
     bool map_snapshot_stream_ = false;
     std::uint64_t map_graph_revision_ = 0;

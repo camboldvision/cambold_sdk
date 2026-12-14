@@ -81,6 +81,7 @@ class Server
         std::uint64_t id = 0, revision = 0;
         MapNode node;
         std::shared_ptr<const MapSnapshot> snapshot;
+        MapGeometry geometry = MapGeometry::Dense;
     };
     struct MapTransfer
     {
@@ -101,6 +102,7 @@ class Server
     bool map_reset_ = true, map_paused_ = false;
     bool map_pose_batches_ = false;
     bool map_snapshots_ = false;
+    bool map_layers_ = false;
     bool run_active_ = false, map_session_visible_ = false;
     Json status_locked() const;
     mutable std::mutex mutex_;

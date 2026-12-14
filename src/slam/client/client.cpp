@@ -120,7 +120,7 @@ void Client::live(std::string port, TransportFactory factory)
                 pending.emplace(f.request_id, Pending{f, svio::monotonic_ns() + 1000000000ull, 0});
             };
             send(svio::Hello, {{"client", "cambold_slam_viewer"},
-                               {"capabilities", {"map_pose_batch_v1", "map_snapshot_v2"}},
+                               {"capabilities", {"map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1"}},
                                {"client_nonce", nonce},
                                {"protocol", {{"major", 1}, {"min_minor", 0}, {"max_minor", 0}}},
                                {"max_payload_bytes", 4096}});
@@ -167,11 +167,13 @@ void Client::live(std::string port, TransportFactory factory)
                         const auto received = svio::json_u64(json, "session_id");
                         if (!session)
                         {
-                            if (!json.contains("capabilities") ||
+                            if (!json.contains("capabilities") || !json["capabilities"].is_array() ||
                                 std::find(json["capabilities"].begin(), json["capabilities"].end(),
-                                          "incremental_map_v1") == json["capabilities"].end())
+                                          "incremental_map_v1") == json["capabilities"].end() ||
+                                std::find(json["capabilities"].begin(), json["capabilities"].end(),
+                                          "map_layers_v1") == json["capabilities"].end())
                                 throw std::runtime_error(
-                                    "CamBold SLAM incremental map protocol required; update the "
+                                    "CamBold SLAM layered map protocol required; update the "
                                     "board and viewer together");
                             session = received;
                             backoff = 0;

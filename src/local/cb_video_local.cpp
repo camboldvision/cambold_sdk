@@ -30,6 +30,10 @@ struct CbVideoSession::Impl
 };
 
 CbVideoSession::CbVideoSession(FrameCallback callback) : impl_(new Impl(std::move(callback))) {}
+CbVideoSession::CbVideoSession(FrameCallback callback, const Options &)
+    : impl_(new Impl(std::move(callback)))
+{
+}
 CbVideoSession::~CbVideoSession()
 {
     impl_->stop();

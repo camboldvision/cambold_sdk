@@ -6,9 +6,9 @@
 #include <stdint.h>
 
 #define CB_SDK_VERSION_MAJOR 1
-#define CB_SDK_VERSION_MINOR 0
+#define CB_SDK_VERSION_MINOR 1
 #define CB_SDK_VERSION_PATCH 0
-#define CB_SDK_VERSION "1.0.0"
+#define CB_SDK_VERSION "1.1.0"
 
 /* One public C ABI for applications on a PC and on a CamBold camera.
    Select CB_SDK_BACKEND=USB or LOCAL at CMake configure time. No application
@@ -38,7 +38,8 @@ extern "C"
         CB_EVENT_STEREO_STATUS = 14,
         CB_EVENT_DISPARITY = 15,
         CB_EVENT_CALIBRATION_STATUS = 16,
-        CB_EVENT_CALIBRATION_PREVIEW = 17
+        CB_EVENT_CALIBRATION_PREVIEW = 17,
+        CB_EVENT_EPIPOLAR_PREVIEW = 18
     };
 
     typedef struct cb_event
@@ -90,6 +91,33 @@ extern "C"
        sequence <= after_sequence. No image pointer survives this call. */
     int cb_get_calibration_preview(cb_t *, uint64_t after_sequence, cb_calibration_preview *,
                                    uint8_t *jpeg, size_t *jpeg_size);
+
+    enum cb_epipolar_action {
+        CB_EPIPOLAR_STATUS = 0, CB_EPIPOLAR_START = 1, CB_EPIPOLAR_PAUSE = 2,
+        CB_EPIPOLAR_RESUME = 3, CB_EPIPOLAR_CLEAR = 4, CB_EPIPOLAR_STOP = 5
+    };
+    typedef struct cb_epipolar_options {
+        uint32_t struct_size;
+        uint32_t tag_rows, tag_cols;
+        double tag_spacing; /* Gap / black tag edge; Tag36h11, border 2. */
+        uint32_t reserved[4];
+    } cb_epipolar_options;
+    /* Validates current board rectification using measured AprilGrid corners.
+       No calibration ENTER is required. Stop depth/SLAM before START. A transient
+       30 Hz capture lease restores the original rate on STOP/disconnect timeout;
+       no EEPROM settings change. STATUS renews the 15-second client lease.
+       Replies use CB_EVENT_CALIBRATION_STATUS and matching request_id. */
+    int cb_epipolar_command(cb_t *, enum cb_epipolar_action, const cb_epipolar_options *,
+                            uint64_t request_id);
+    /* Atomically copies one same-frame JSON result and stereo JPEG. info uses
+       the combined image width. JSON includes both per-eye grids and measured
+       corner pairs [id,xL,yL,xR,yR,yL-yR] in native rectified pixel coordinates.
+       Both sizes are in/out capacities; JSON size includes the final NUL.
+       ENOSPC reports both required sizes; EAGAIN means no newer frame.
+       CB_EVENT_EPIPOLAR_PREVIEW also exposes the version-2 binary packet.
+       cb_get_calibration_status() contains a separate "epipolar" status object. */
+    int cb_get_epipolar_preview(cb_t *, uint64_t after_sequence, cb_calibration_preview *,
+                                char *json, size_t *json_size, uint8_t *jpeg, size_t *jpeg_size);
     enum cb_calibration_report_kind {
         CB_CALIBRATION_REPORT_CURRENT = 0,
         CB_CALIBRATION_REPORT_JOINT = 1,
@@ -206,7 +234,8 @@ extern "C"
     {
         CB_STEREO_MODEL_UNSPECIFIED = 0,
         CB_STEREO_MODEL_STANDARD = 1,
-        CB_STEREO_MODEL_HIGH_ACCURACY = 2
+        CB_STEREO_MODEL_HIGH_ACCURACY = 2,
+        CB_STEREO_MODEL_ULTRA_HIGH_ACCURACY = 3
     };
     typedef struct cb_stereo_mode
     {
@@ -296,6 +325,32 @@ extern "C"
     int cb_set_disparity_config_with_cx(cb_t *, uint32_t mode_id, float focal_px,
                                        uint32_t projection, float vertical_fov_deg,
                                        float cx, uint64_t request_id);
+
+    enum cb_disparity_config_fields
+    {
+        CB_DISPARITY_CFG_MODE = 1u << 0,
+        CB_DISPARITY_CFG_FOCAL = 1u << 1,
+        CB_DISPARITY_CFG_PROJECTION = 1u << 2,
+        CB_DISPARITY_CFG_VERTICAL_FOV = 1u << 3,
+        CB_DISPARITY_CFG_CY = 1u << 4,
+        CB_DISPARITY_CFG_CX = 1u << 5
+    };
+
+    typedef struct cb_disparity_config
+    {
+        uint32_t struct_size;
+        uint64_t field_mask;
+        uint32_t mode_id;
+        float focal_px;
+        uint32_t projection;
+        float vertical_fov_deg;
+        float cy;
+        float cx;
+        uint32_t reserved[8];
+    } cb_disparity_config;
+
+    int cb_set_disparity_config_v2(cb_t *, const cb_disparity_config *config,
+                                   uint64_t request_id);
     /* Reconstruct optical-camera XYZ metres from a disparity value in pixels.
        Cylindrical: rho=fx*B/d, X=(u-cx)*rho/fx, Y=rho*sin(theta),
        Z=rho*cos(theta), theta=(v-cy)/fy. Returns -EINVAL for invalid input. */
@@ -394,7 +449,10 @@ extern "C"
        map_delta: reset + upsert/pose/erase by keyframe id. Apply each poll once;
        use exactly one consumer per host. Point payload xyzrgb16 is base64 LE
        float32 XYZ + RGB888 + pad in each keyframe's IMU frame; pose transforms
-       it into map coordinates. Sparse points use the same layout and channel.
+       it into map coordinates. Each upsert's clouds.dense / clouds.sparse
+       fields carry independent layers using the same point layout. An omitted
+       layer retains its data; count zero clears it. Reconstruction settings do
+       not change layer membership. The board must support map_layers_v1.
        Both APIs allocate *out_json; free it with cb_slam_free_json(). */
     int cb_slam_get_json(cb_t *, char **out_json);
     int cb_slam_poll_json(cb_t *, char **out_json);
@@ -407,7 +465,91 @@ extern "C"
        retained. Opening starts discovery/reconnection and may succeed before the
        service/device is ready. cb_close joins all SDK workers. Call it from an
        application thread, never from an SDK callback. */
+    const char *cb_sdk_version(void);
+    void cb_sdk_version_numbers(int *major, int *minor, int *patch);
+
+    enum cb_backend_type
+    {
+        CB_BACKEND_UNKNOWN = 0,
+        CB_BACKEND_USB = 1,
+        CB_BACKEND_LOCAL = 2
+    };
+
+    enum cb_device_flags
+    {
+        CB_DEVICE_FLAG_HAS_CONTROL = 1u << 0,
+        CB_DEVICE_FLAG_HAS_DEBUG = 1u << 1,
+        CB_DEVICE_FLAG_HAS_VIDEO = 1u << 2
+    };
+
+    typedef struct cb_device_desc
+    {
+        uint32_t struct_size;
+        uint32_t backend;
+        uint16_t vendor_id;
+        uint16_t product_id;
+        uint8_t bus_number;
+        uint8_t device_address;
+        uint16_t flags;
+        char id[128];
+        char serial[128];
+        char product[128];
+        char location[128];
+        uint32_t reserved[8];
+    } cb_device_desc;
+
+    int cb_enumerate_devices(cb_device_desc *out_devices, size_t *inout_count);
+
+    typedef struct cb_open_options
+    {
+        uint32_t struct_size;
+        uint32_t flags;
+        const char *device_id;
+        const char *control_port;
+        uint32_t control_baudrate;
+        uint16_t vendor_id;
+        uint16_t product_id;
+        cb_event_callback callback;
+        void *user;
+        uint64_t reserved[4];
+    } cb_open_options;
+
+    typedef struct cb_video_open_options
+    {
+        uint32_t struct_size;
+        uint32_t flags;
+        const char *device_id;
+        const cb_t *host;
+        uint32_t preferred_width;
+        uint32_t preferred_height;
+        uint16_t vendor_id;
+        uint16_t product_id;
+        cb_video_frame_callback callback;
+        void *user;
+        uint64_t reserved[4];
+    } cb_video_open_options;
+
+    typedef struct cb_device_info
+    {
+        uint32_t struct_size;
+        uint32_t backend;
+        uint8_t protocol_major;
+        uint8_t protocol_minor;
+        uint16_t reserved0;
+        uint32_t capabilities;
+        uint32_t imu_odr_hz;
+        uint32_t video_width;
+        uint32_t video_height;
+        uint32_t default_fps;
+        char device_id[128];
+        char serial[128];
+        char product_name[128];
+        char board_name[64];
+        uint32_t reserved[8];
+    } cb_device_info;
+
     int cb_open(const cb_config *config, cb_t **out_host);
+    int cb_open_ex(const cb_open_options *options, cb_t **out_host);
     void cb_close(cb_t *host);
     int cb_connected(const cb_t *host);
     /* Re-send the non-blocking HELLO/CAPS probe.  This is useful when the USB
@@ -418,6 +560,7 @@ extern "C"
     uint64_t cb_next_request_id(cb_t *host);
 
     int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc);
+    int cb_video_open_ex(const cb_video_open_options *options, cb_video_t **out_uvc);
     int cb_video_start(cb_video_t *uvc, char *error, size_t error_capacity);
     void cb_video_stop(cb_video_t *uvc);
     void cb_video_close(cb_video_t *uvc);
@@ -461,6 +604,9 @@ extern "C"
        invalid arguments. No USB I/O is performed by this getter. The cached name
        is refreshed on connection and cleared on disconnect. */
     int cb_get_device_name(const cb_t *host, char *out, size_t capacity);
+    int cb_get_device_id(const cb_t *host, char *out, size_t capacity);
+    int cb_get_device_serial(const cb_t *host, char *out, size_t capacity);
+    int cb_get_device_info(const cb_t *host, cb_device_info *out_info);
 
     /* Copies the latest JSON metrics/status into caller-owned storage. */
     int cb_get_metrics_json(const cb_t *host, char *out, size_t capacity);

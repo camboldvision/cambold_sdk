@@ -17,6 +17,9 @@ extern "C"
 #define CB_CAP_STEREO_DISPARITY (1u << 7)
 #define CB_CAP_SLAM (1u << 8)
 #define CB_CAP_CALIBRATION (1u << 9)
+#define CB_CAP_EXTENSIBLE_STEREO_CONFIG (1u << 10)
+#define CB_CAP_EPIPOLAR_VALIDATION (1u << 11)
+#define CB_STEREO_CONFIG_V2_MAGIC 0x43464732u
 
     enum cb_message_type
     {

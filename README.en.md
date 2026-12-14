@@ -113,13 +113,14 @@ applications using the camera first. See the
 
 | Feature | Main APIs |
 | --- | --- |
-| Device name and connection | `cb_get_device_name`, `cb_connected`, `cb_refresh_connection` |
+| Version and enumeration | `cb_sdk_version`, `cb_sdk_version_numbers`, `cb_enumerate_devices`, `cb_open_ex` |
+| Device name and connection | `cb_get_device_name`, `cb_get_device_id`, `cb_get_device_serial`, `cb_get_device_info`, `cb_connected`, `cb_refresh_connection` |
 | Settings and capabilities | `cb_request_device_config`, `cb_decode_device_config`, `cb_set_frame_rate` |
-| JPEG | `cb_video_open/start/stop/close`, `cb_video_frame` callback |
+| JPEG | `cb_video_open`, `cb_video_open_ex`, `cb_video_start/stop/close`, `cb_video_frame` callback |
 | IMU | `cb_set_imu_output`, `CB_EVENT_IMU_BATCH`, `cb_decode_imu_batch` |
 | Depth and color | `cb_set_disparity_enabled`, `cb_get_disparity` |
 | Disparity filtering | `cb_set_disparity_filter_enabled`; query `CB_STEREO_FILTER_SUPPORTED/ENABLED` in stereo status |
-| Projection and 3D coordinates | `cb_set_disparity_config_ex`, `cb_disparity_to_point` |
+| Projection and 3D coordinates | `cb_set_disparity_config_v2`, `cb_set_disparity_config_ex`, `cb_disparity_to_point` |
 | SLAM | `cb_slam_start/stop`, `cb_slam_set_processing`, `cb_slam_set_elevator`, `cb_slam_get_pose`, `cb_slam_poll_json` |
 | Calibration | `cb_calibration_command`, `cb_get_calibration_status`, `cb_get_calibration_preview`, `cb_request_calibration_report` |
 | System and terminal | `cb_request_metrics`, `cb_debug_open/read/write/close` |
@@ -216,7 +217,8 @@ changes or the connection fails. Report chunks do not replace periodic status.
 
 Current parameters are read from YAML on request. Detailed reports persist when
 their calibration stage completes and include the YAML snapshot used at that
-time. Reports have `version=1` and `kind=current/joint/imu`. Historical YAML alone
+time. Reports have `version=1` and `kind=current/joint/imu`. Joint reports
+use retained corners for all error statistics and plots. Historical YAML alone
 cannot reconstruct error curves. Missing detailed reports return an error; check
 `reports.current/joint/imu` in status for availability.
 
@@ -274,3 +276,21 @@ and copyright notices; see [THIRD_PARTY.md](THIRD_PARTY.md).
 The board advertises and validates resolutions, frame rates and modes. The SDK has no device resolution caps or frame-rate whitelist. Read `mode_count` with `cb_decode_stereo_status()`, then decode caller-owned mode storage with `cb_decode_stereo_modes()`. Use `cb_decode_frame_rates()` for the rate list. A null output pointer queries the required count and returns `-ENOSPC`. Allocate disparity planes using the dimensions returned by `cb_get_disparity()`.
 
 This update removes the fixed `cb_stereo_status.modes` and `cb_device_config.frame_rates` arrays. Rebuild client applications against the updated API; see `examples/camera.c` and Wiki chapter 2.
+
+### On-device epipolar validation
+
+When `CB_CAP_EPIPOLAR_VALIDATION` is advertised, `cb_epipolar_command()` starts, pauses, resumes, clears, or stops validation. Stop depth inference, SLAM, and calibration first. Fill `cb_epipolar_options.struct_size`, tag rows/columns, and spacing for the same AprilGrid used by joint calibration. No calibration ENTER or physical target size is required.
+
+Send `CB_EPIPOLAR_STATUS` about every two seconds to renew the task. A transient 30Hz capture lease restores the original rate on stop and never writes EEPROM. It expires after 15 seconds without renewal. Command replies arrive as `CB_EVENT_CALIBRATION_STATUS` with `channel: "epipolar"` and the original request ID. The `epipolar` object in `cb_get_calibration_status()` provides state and errors.
+
+`cb_get_epipolar_preview()` atomically copies a same-frame stereo JPEG and JSON. Null buffers query both required sizes; JSON size includes its terminating NUL. Insufficient buffers return `-ENOSPC`; no newer result returns `-EAGAIN`. Each `points` entry is `[id,xL,yL,xR,yR,yL-yR]`. The two `grids` hold per-eye cells as `[count,signed_mean,mean_absolute_error,RMS,maximum_absolute_error]`. Coordinates and errors use native, unrotated rectified pixels; zero-count cells are unobserved. Event consumers can use `CB_EVENT_EPIPOLAR_PREVIEW`, whose payload is the complete version-2 frame packet.
+
+### Multi-device enumeration and v1.1 extensible APIs
+
+SDK 1.1.0 remains 100% backward-compatible with the 1.0.0 C API and adds extensible APIs whose option/info structs carry `struct_size` for ABI evolution:
+
+- **Version queries**: `cb_sdk_version()` and `cb_sdk_version_numbers()` report the runtime SDK version.
+- **Device enumeration and targeted open**: Call `cb_enumerate_devices()` to list available USB or LOCAL cameras (`device_id`, serial, product name, VID/PID, USB location, flags). Use `cb_open_ex()` with `device_id` (and optional VID/PID) to bind to a specific camera; omitting `device_id` when multiple cameras are attached returns an error asking the caller to select one explicitly.
+- **Bound video streams**: Call `cb_video_open_ex()` with `options.host` (or an explicit `device_id` and preferred resolution) to bind the matching UVC/LOCAL video stream to the selected control connection.
+- **Device info**: After connecting, call `cb_get_device_id()`, `cb_get_device_serial()`, and `cb_get_device_info()` to retrieve identifiers, protocol version, capabilities, IMU ODR, and default video parameters.
+- **Extensible stereo config**: `cb_set_disparity_config_v2()` supports partial updates via `field_mask` (projection, model, focal scale, disparity filter, etc.). It sends the v2 wire format when the camera advertises `CB_CAP_EXTENSIBLE_STEREO_CONFIG` and automatically falls back to legacy v1.0 requests on older firmware.

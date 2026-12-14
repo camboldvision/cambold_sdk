@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(cambold_sdk VERSION 1.0.0 LANGUAGES C CXX)
+project(cambold_sdk VERSION 1.1.0 LANGUAGES C CXX)
 
 if(TARGET cb_sdk)
     return()

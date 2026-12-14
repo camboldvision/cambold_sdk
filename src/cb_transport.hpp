@@ -10,15 +10,45 @@
 #include "cb_macos_usb_capture.hpp"
 #endif
 
-/* A small byte-stream adapter over one vendor-specific USB interface.  The
- * board's generic serial gadget exposes exactly one bulk-IN and one bulk-OUT
- * endpoint per logical channel; this class deliberately hides USB packet
- * boundaries from the existing framed protocol. */
+struct CbDeviceDescriptor
+{
+    uint32_t backend = 0;
+    uint16_t vendor_id = 0;
+    uint16_t product_id = 0;
+    uint8_t bus_number = 0;
+    uint8_t device_address = 0;
+    uint16_t flags = 0;
+    std::string id;
+    std::string serial;
+    std::string product;
+    std::string location;
+    uint64_t platform_id = 0;
+};
+
+struct CbTransportOpenOptions
+{
+    std::string device_id;
+    std::string requested_port;
+    uint16_t vendor_id = 0;
+    uint16_t product_id = 0;
+    bool control = true;
+};
+
 class CbTransport
 {
   public:
-    static std::unique_ptr<CbTransport> open(const std::string &requested, bool control,
+    static std::vector<CbDeviceDescriptor> enumerate(uint16_t vendor_id = 0,
+                                                     uint16_t product_id = 0);
+    static std::unique_ptr<CbTransport> open(const CbTransportOpenOptions &options,
                                              std::string *error);
+    static std::unique_ptr<CbTransport> open(const std::string &requested, bool control,
+                                             std::string *error)
+    {
+        CbTransportOpenOptions options;
+        options.requested_port = requested;
+        options.control = control;
+        return open(options, error);
+    }
     ~CbTransport();
 
     CbTransport(const CbTransport &) = delete;
@@ -39,10 +69,35 @@ class CbTransport
     {
         return device_name_;
     }
+    const std::string &device_id() const
+    {
+        return device_id_;
+    }
+    const std::string &device_serial() const
+    {
+        return device_serial_;
+    }
+    const std::string &device_location() const
+    {
+        return device_location_;
+    }
+    uint16_t vendor_id() const
+    {
+        return vendor_id_;
+    }
+    uint16_t product_id() const
+    {
+        return product_id_;
+    }
+    uint8_t bus_number() const
+    {
+        return bus_number_;
+    }
+    uint8_t device_address() const
+    {
+        return device_address_;
+    }
     size_t write(const std::vector<uint8_t> &data);
-    /* Read at most one bulk transfer.  A timeout of zero is treated as a
-     * short non-blocking poll by the platform backends; the default keeps the
-     * control-channel worker's existing bounded wait. */
     size_t read(uint8_t *data, size_t capacity, int timeout_ms = 100);
     int resize_terminal(uint16_t columns, uint16_t rows);
     void close();
@@ -55,8 +110,15 @@ class CbTransport
     int interface_number_ = -1;
     uint8_t endpoint_in_ = 0;
     uint8_t endpoint_out_ = 0;
+    uint16_t vendor_id_ = 0;
+    uint16_t product_id_ = 0;
+    uint8_t bus_number_ = 0;
+    uint8_t device_address_ = 0;
     std::string name_;
     std::string device_name_;
+    std::string device_id_;
+    std::string device_serial_;
+    std::string device_location_;
     int local_fd_ = -1;
     int child_pid_ = -1;
 #ifdef __APPLE__

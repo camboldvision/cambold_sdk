@@ -99,6 +99,7 @@ void Server::clear_session()
     reset_map_sync();
     map_pose_batches_ = false;
     map_snapshots_ = false;
+    map_layers_ = false;
     map_session_visible_ = false;
     budget_ = 65536;
     tokens_ = 16384;
@@ -272,9 +273,15 @@ void Server::receive(const Frame &f)
         {
             auto j = parse_json(f);
             auto p = j.at("protocol");
-            if (p.at("major") != 1 || p.at("min_minor").get<int>() > 0 ||
-                p.at("max_minor").get<int>() < 0)
+            constexpr int kServerMajor = 1;
+            constexpr int kServerMinor = 0;
+            const int client_major = p.at("major").get<int>();
+            const int min_minor = p.at("min_minor").get<int>();
+            const int max_minor = p.at("max_minor").get<int>();
+            if (client_major != kServerMajor || min_minor < 0 || min_minor > max_minor ||
+                min_minor > kServerMinor || max_minor < 0)
                 throw std::runtime_error("VERSION_MISMATCH");
+            const int negotiated_minor = std::min(kServerMinor, max_minor);
             const auto nonce = j.at("client_nonce").get<std::string>();
             if (nonce.size() < 16 || nonce.size() > 64)
                 throw std::runtime_error("Invalid client_nonce");
@@ -295,16 +302,18 @@ void Server::receive(const Frame &f)
                                                "map_pose_batch_v1") != capabilities.end();
                 map_snapshots_ = std::find(capabilities.begin(), capabilities.end(),
                                           "map_snapshot_v2") != capabilities.end();
+                map_layers_ = map_snapshots_ && std::find(capabilities.begin(), capabilities.end(),
+                                          "map_layers_v1") != capabilities.end();
                 hello_reply_ = {{"client_nonce", nonce_},
                                 {"session_id", id_string(session_)},
                                 {"device_boot_id", boot_},
-                                {"protocol", {{"major", 1}, {"minor", 0}}},
+                                {"protocol", {{"major", kServerMajor}, {"minor", negotiated_minor}}},
                                 {"max_payload_bytes", payload_limit_},
                                 {"device", descriptors_["device"]},
                                 {"capabilities",
                                  {"pose", "imu_calibrated", "map_keyframes", "keyframe_poses",
                                   "features_left", "image_rectified_left", "dense_map",
-                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "time_sync", "map_management", "runtime_processing", "runtime_elevator"}}};
+                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator"}}};
             }
             auto result = hello_reply_;
             result.update(status_locked());

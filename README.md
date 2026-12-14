@@ -104,13 +104,14 @@ macOS 的驱动捕获作用于整个复合 USB 设备。捕获期间，MTP、系
 
 | 功能 | 主要接口 |
 | --- | --- |
-| 名称和连接 | `cb_get_device_name`、`cb_connected`、`cb_refresh_connection` |
+| 版本与枚举 | `cb_sdk_version`、`cb_sdk_version_numbers`、`cb_enumerate_devices`、`cb_open_ex` |
+| 名称和连接 | `cb_get_device_name`、`cb_get_device_id`、`cb_get_device_serial`、`cb_get_device_info`、`cb_connected`、`cb_refresh_connection` |
 | 参数和能力 | `cb_request_device_config`、`cb_decode_device_config`、`cb_set_frame_rate` |
-| JPEG | `cb_video_open/start/stop/close`、`cb_video_frame` 回调 |
+| JPEG | `cb_video_open`、`cb_video_open_ex`、`cb_video_start/stop/close`、`cb_video_frame` 回调 |
 | IMU | `cb_set_imu_output`、`CB_EVENT_IMU_BATCH`、`cb_decode_imu_batch` |
 | 深度和颜色 | `cb_set_disparity_enabled`、`cb_get_disparity` |
 | 视差过滤 | `cb_set_disparity_filter_enabled`，通过 `CB_STEREO_FILTER_SUPPORTED/ENABLED` 查询支持情况与状态 |
-| 投影和三维坐标 | `cb_set_disparity_config_ex`、`cb_disparity_to_point` |
+| 投影和三维坐标 | `cb_set_disparity_config_v2`、`cb_set_disparity_config_ex`、`cb_disparity_to_point` |
 | SLAM | `cb_slam_start/stop`、`cb_slam_set_processing`、`cb_slam_set_elevator`、`cb_slam_get_pose`、`cb_slam_poll_json` |
 | 相机标定 | `cb_calibration_command`、`cb_get_calibration_status`、`cb_get_calibration_preview`、`cb_request_calibration_report` |
 | 系统与终端 | `cb_request_metrics`、`cb_debug_open/read/write/close` |
@@ -186,7 +187,7 @@ YAML 中已有有效 IMU 噪声。`START_IMU` 需要连续静置至少 7200 秒�
 再解析为 JSON。报告变化或连接中断时从零重新读取。分片回复不会替换周期状态缓存。
 
 当前参数随请求读取 YAML；两种详细报告由对应阶段完成后分别持久化，包含当时的 YAML 快照。
-报告字段 `version=1`，`kind=current/joint/imu`。历史 YAML 不含误差曲线，尚未生成详细报告时
+报告字段 `version=1`，`kind=current/joint/imu`。联合报告的误差统计和图表统一使用最终保留角点。历史 YAML 不含误差曲线，尚未生成详细报告时
 请求会返回明确错误。状态的 `reports.current/joint/imu` 可用于判断文件是否存在。
 
 ## 多应用使用
@@ -236,3 +237,21 @@ CamBold contributors 所有。第三方代码保留各自的许可与版权声�
 分辨率、帧率和模式由板端上报并校验，SDK 不再保存尺寸上限或帧率白名单。调用 `cb_decode_stereo_status()` 获取 `mode_count`，再用 `cb_decode_stereo_modes()` 读取模式列表；帧率列表使用 `cb_decode_frame_rates()`。列表由调用者分配，可传入空指针查询数量（返回 `-ENOSPC`）。视差缓冲区按 `cb_get_disparity()` 返回的宽高分配。
 
 此次更新移除了 `cb_stereo_status.modes` 和 `cb_device_config.frame_rates` 固定数组，需按新接口重新编译应用。完整示例见 `examples/camera.c` 和 Wiki 第二章。
+
+### 板端极线校验
+
+设备上报 `CB_CAP_EPIPOLAR_VALIDATION` 后，可通过 `cb_epipolar_command()` 启动、暂停、恢复、清空或停止极线校验。启动前停止深度推理、SLAM 和标定任务；填写 `cb_epipolar_options` 的 `struct_size`、标签行列数和间距比，使用与联合标定相同的 AprilGrid。无需进入标定模式或提供物理尺寸。
+
+每隔约 2 秒发送 `CB_EPIPOLAR_STATUS` 续期。任务使用临时 30Hz 采集租约，停止后恢复原采集帧率，不写入 EEPROM；15 秒未续期时自动释放。命令回复通过 `CB_EVENT_CALIBRATION_STATUS` 返回，带有 `channel: "epipolar"` 和原请求编号。`cb_get_calibration_status()` 中的 `epipolar` 对象提供运行状态和错误。
+
+`cb_get_epipolar_preview()` 一次复制同一帧的双目 JPEG 和 JSON。传入空缓冲区可查询两者所需大小，JSON 大小包含末尾空字符；缓冲区不足返回 `-ENOSPC`，没有更新返回 `-EAGAIN`。`points` 的元素为 `[id,xL,yL,xR,yR,yL-yR]`；`grids` 分别保存左右图的网格，每格为 `[样本数,有符号平均误差,平均绝对误差,RMS,最大绝对误差]`。坐标和误差使用未旋转矫正图的像素单位，零样本网格表示未观测。事件模式可订阅 `CB_EVENT_EPIPOLAR_PREVIEW`，其负载为版本 2 的完整帧包。
+
+### 多设备枚举与 v1.1 扩展接口
+
+SDK 1.1.0 保持对 1.0.0 C API 的完全向后兼容，并新增以下可扩展接口（所有扩展结构体均通过 `struct_size` 进行版本和尺寸校验）：
+
+- **版本查询**：`cb_sdk_version()` 与 `cb_sdk_version_numbers()` 返回当前运行时 SDK 版本。
+- **多设备枚举与定向打开**：调用 `cb_enumerate_devices()` 枚举当前可用的 USB 或 LOCAL 设备（包含 `device_id`、序列号、产品名、VID/PID、USB 位置及能力标记）。通过 `cb_open_ex()` 传入 `device_id`（或自定义 VID/PID）绑定目标相机；多台相机同时接入且未指定 `device_id` 时返回错误提示显式选择。
+- **视频与控制绑定**：调用 `cb_video_open_ex()` 并关联 `options.host`（或显式指定 `device_id` / 期望分辨率），自动绑定同一台设备的 UVC/本地视频流。
+- **设备能力查询**：连接后调用 `cb_get_device_id()`、`cb_get_device_serial()` 与 `cb_get_device_info()` 获取设备标识、协议版本、能力位、IMU ODR 及视频默认参数。
+- **可扩展深度配置**：`cb_set_disparity_config_v2()` 通过 `field_mask` 支持按字段增量更新（投影模式、模型、焦距、过滤开关等）；若板端支持 `CB_CAP_EXTENSIBLE_STEREO_CONFIG` 则使用 v2 载荷，否则自动降级为 1.0 兼容协议。

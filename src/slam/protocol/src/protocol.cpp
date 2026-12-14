@@ -682,6 +682,8 @@ Bytes encode_map_delta(const MapDelta &d)
     require((d.context.stream == 9 || d.context.stream == 3) && d.sync && d.context.sample &&
                 action <= 5,
             "Invalid map delta context");
+    require(unsigned(d.geometry) <= 1 && (d.action == MapAction::Upsert || d.geometry == MapGeometry::Dense),
+            "Invalid map geometry layer");
     require((d.action == MapAction::Reset || batch || graph ? d.id == 0 : d.id > 0) && d.pose.id == d.id,
             "Invalid map node ID");
     require(d.total <= (graph ? map_display_node_limit : dense_point_limit) && d.offset <= d.total && d.points.size() <= 250 &&
@@ -701,7 +703,7 @@ Bytes encode_map_delta(const MapDelta &d)
     w.u64(d.revision);
     w.u64(d.id);
     w.u8(std::uint8_t(d.action));
-    w.u8(0);
+    w.u8(std::uint8_t(d.geometry));
     w.u16(0);
     w.u32(d.offset);
     w.u32(d.total);
@@ -759,7 +761,8 @@ MapDelta decode_map_delta(const Bytes &b)
     d.revision = r.u64();
     d.id = r.u64();
     const auto action = r.u8();
-    require(action <= 5 && r.u8() == 0 && r.u16() == 0, "Invalid map action");
+    d.geometry = MapGeometry(r.u8());
+    require(action <= 5 && r.u16() == 0, "Invalid map action");
     d.action = MapAction(action);
     d.offset = r.u32();
     d.total = r.u32();

@@ -5,6 +5,18 @@
 
 namespace cambold::detail
 {
+void Scene::map_pose_change(const svio::KeyframePose &pose)
+{
+    auto &change = map_changes_[pose.id];
+    if (change.is_null() || change.value("action", "") == "erase")
+        change = {{"action", "pose"}, {"id", svio::id_string(pose.id)}};
+    change["p"] = pose.position;
+    change["q"] = pose.quaternion;
+}
+void Scene::map_erase_change(std::uint64_t id)
+{
+    map_changes_[id] = {{"action", "erase"}, {"id", svio::id_string(id)}};
+}
 void Scene::reset_map()
 {
     map_assembly_.reset();
@@ -112,8 +124,8 @@ void Scene::map_delta(const svio::MapDelta &d)
             for (auto it = map_nodes_.begin(); it != map_nodes_.end();)
                 if (!next.count(it->first))
                 {
-                    map_changes_[it->first] = {{"action", "erase"}, {"id", svio::id_string(it->first)}};
-                    map_points_ -= it->second;
+                    map_erase_change(it->first);
+                    map_points_ -= it->second[0] + it->second[1];
                     it = map_nodes_.erase(it);
                 }
                 else ++it;
@@ -121,21 +133,13 @@ void Scene::map_delta(const svio::MapDelta &d)
             {
                 if (!map_nodes_.count(p.first))
                 {
-                    map_nodes_[p.first] = 0;
+                    map_nodes_[p.first] = {};
                     map_changes_[p.first] = {{"action", "upsert"}, {"id", svio::id_string(p.first)},
-                        {"p", p.second.position}, {"q", p.second.quaternion}, {"count", 0}, {"xyzrgb16", ""}};
+                        {"p", p.second.position}, {"q", p.second.quaternion}};
                 }
                 else
                 {
-                    auto change = map_changes_.find(p.first);
-                    if (change != map_changes_.end() && change->second["action"] == "upsert")
-                    {
-                        change->second["p"] = p.second.position;
-                        change->second["q"] = p.second.quaternion;
-                    }
-                    else
-                        map_changes_[p.first] = {{"action", "pose"}, {"id", svio::id_string(p.first)},
-                            {"p", p.second.position}, {"q", p.second.quaternion}};
+                    map_pose_change(p.second);
                 }
             }
             map_poses_ = std::move(next);
@@ -158,6 +162,7 @@ void Scene::map_delta(const svio::MapDelta &d)
             auto &a = *map_assembly_;
             const auto &f = a.first;
             if (f.action != d.action || f.context.sample != d.context.sample || f.id != d.id || f.total != d.total ||
+                f.geometry != d.geometry ||
                 f.revision != d.revision || f.pose.position != d.pose.position ||
                 f.pose.quaternion != d.pose.quaternion || d.offset != a.points.size())
             {
@@ -169,7 +174,8 @@ void Scene::map_delta(const svio::MapDelta &d)
             if (!end)
                 return;
             const auto previous = map_nodes_.find(d.id);
-            const auto old = previous == map_nodes_.end() ? 0 : previous->second;
+            const unsigned layer = unsigned(d.geometry);
+            const auto old = previous == map_nodes_.end() ? 0 : previous->second[layer];
             if (map_points_ - old + d.total > svio::map_display_point_limit ||
                 (previous == map_nodes_.end() && map_nodes_.size() >= svio::map_display_node_limit))
             {
@@ -197,28 +203,21 @@ void Scene::map_delta(const svio::MapDelta &d)
                 return;
             }
             const auto &display_pose = map_snapshot_stream_ ? pose->second : d.pose;
-            map_changes_[d.id] = {{"action", "upsert"},   {"id", svio::id_string(d.id)},
-                                  {"p", display_pose.position}, {"q", display_pose.quaternion},
-                                  {"count", d.total},     {"xyzrgb16", svio::base64(packed.bytes)}};
+            map_pose_change(display_pose);
+            auto &change = map_changes_[d.id];
+            change["action"] = "upsert";
+            const auto geometry = d.geometry == svio::MapGeometry::Sparse ? "sparse" : "dense";
+            change["clouds"][geometry] = {{"count", d.total}, {"xyzrgb16", svio::base64(packed.bytes)}};
             map_points_ = map_points_ - old + d.total;
-            map_nodes_[d.id] = d.total;
+            map_nodes_[d.id][layer] = d.total;
             map_assembly_.reset();
         }
         else if (d.action == svio::MapAction::Pose || d.action == svio::MapAction::PoseBatch)
         {
             const auto apply_pose = [&](const svio::KeyframePose &pose)
             {
-                auto it = map_changes_.find(pose.id);
-                if (it != map_changes_.end() && it->second["action"] == "upsert")
-                {
-                    it->second["p"] = pose.position;
-                    it->second["q"] = pose.quaternion;
-                }
-                else
-                    map_changes_[pose.id] = {{"action", "pose"},
-                                              {"id", svio::id_string(pose.id)},
-                                              {"p", pose.position},
-                                              {"q", pose.quaternion}};
+                map_poses_[pose.id] = pose;
+                map_pose_change(pose);
             };
             const bool missing = d.action == svio::MapAction::Pose
                 ? !map_nodes_.count(d.id)
@@ -240,10 +239,11 @@ void Scene::map_delta(const svio::MapDelta &d)
             const auto it = map_nodes_.find(d.id);
             if (it != map_nodes_.end())
             {
-                map_points_ -= it->second;
+                map_points_ -= it->second[0] + it->second[1];
                 map_nodes_.erase(it);
             }
-            map_changes_[d.id] = {{"action", "erase"}, {"id", svio::id_string(d.id)}};
+            map_poses_.erase(d.id);
+            map_erase_change(d.id);
         }
     }
     map_sample_ = d.context.sample;

@@ -9,6 +9,15 @@
 class CbVideoSession
 {
   public:
+    struct Options
+    {
+        std::string device_id;
+        uint32_t preferred_width = 0;
+        uint32_t preferred_height = 0;
+        uint16_t vendor_id = 0;
+        uint16_t product_id = 0;
+    };
+
     struct Frame
     {
         std::vector<uint8_t> jpeg;
@@ -23,6 +32,7 @@ class CbVideoSession
     using FrameCallback = std::function<void(Frame &&)>;
 
     explicit CbVideoSession(FrameCallback callback);
+    CbVideoSession(FrameCallback callback, const Options &options);
     ~CbVideoSession();
 
     CbVideoSession(const CbVideoSession &) = delete;
@@ -37,5 +47,4 @@ class CbVideoSession
     Impl *impl_ = nullptr;
 };
 
-// Internal parser shared by USB capture and board shared-memory capture.
 bool cb_parse_jpeg_metadata(const uint8_t *, size_t, CbVideoSession::Frame *);

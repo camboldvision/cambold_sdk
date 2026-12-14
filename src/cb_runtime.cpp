@@ -5,6 +5,7 @@
 #include "cb_disparity_assembler.hpp"
 #include "cb_slam.hpp"
 #include "cb_transport.hpp"
+#include <nlohmann/json.hpp>
 #include <cstdlib>
 
 #include <algorithm>
@@ -135,6 +136,17 @@ class SdkImpl
     {
         if (config.control_port)
             control_requested_port_ = config.control_port;
+    }
+
+    explicit SdkImpl(const cb_open_options &options)
+        : callback_(options.callback), user_(options.user),
+          control_baud_(options.control_baudrate ? options.control_baudrate : 115200),
+          vendor_id_(options.vendor_id), product_id_(options.product_id)
+    {
+        if (options.control_port)
+            control_requested_port_ = options.control_port;
+        if (options.device_id)
+            requested_device_id_ = options.device_id;
     }
 
     ~SdkImpl()
@@ -381,6 +393,74 @@ class SdkImpl
         return (int)device_name_.size();
     }
 
+    int copy_device_id(char *out, size_t capacity) const
+    {
+        if (!out || capacity == 0)
+            return -EINVAL;
+        out[0] = '\0';
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        const std::string &value =
+            !active_device_id_.empty() ? active_device_id_ : requested_device_id_;
+        if (value.empty())
+            return -ENOENT;
+        if (value.size() + 1 > capacity)
+            return -ENOSPC;
+        std::memcpy(out, value.c_str(), value.size() + 1);
+        return (int)value.size();
+    }
+
+    int copy_device_serial(char *out, size_t capacity) const
+    {
+        if (!out || capacity == 0)
+            return -EINVAL;
+        out[0] = '\0';
+        std::lock_guard<std::mutex> lock(state_mutex_);
+        if (device_serial_.empty())
+            return -ENOENT;
+        if (device_serial_.size() + 1 > capacity)
+            return -ENOSPC;
+        std::memcpy(out, device_serial_.c_str(), device_serial_.size() + 1);
+        return (int)device_serial_.size();
+    }
+
+    uint32_t capabilities() const
+    {
+        return capabilities_.load(std::memory_order_acquire);
+    }
+
+    int get_device_info(cb_device_info *out_info) const
+    {
+        const size_t min_size = offsetof(cb_device_info, board_name) + 64u;
+        if (!out_info || out_info->struct_size < min_size)
+            return -EINVAL;
+        const size_t caller_size = out_info->struct_size;
+        cb_device_info full{};
+        full.struct_size = static_cast<uint32_t>(std::min(caller_size, sizeof(cb_device_info)));
+#ifdef CB_SDK_LOCAL
+        full.backend = CB_BACKEND_LOCAL;
+#else
+        full.backend = CB_BACKEND_USB;
+#endif
+        {
+            std::lock_guard<std::mutex> lock(state_mutex_);
+            full.protocol_major = protocol_major_;
+            full.protocol_minor = protocol_minor_;
+            full.capabilities = capabilities_.load(std::memory_order_acquire);
+            full.imu_odr_hz = imu_odr_hz_;
+            full.video_width = video_width_;
+            full.video_height = video_height_;
+            full.default_fps = default_fps_;
+            const std::string &id_value =
+                !active_device_id_.empty() ? active_device_id_ : requested_device_id_;
+            copy_string(id_value, full.device_id, sizeof(full.device_id));
+            copy_string(device_serial_, full.serial, sizeof(full.serial));
+            copy_string(device_name_, full.product_name, sizeof(full.product_name));
+            copy_string(board_name_, full.board_name, sizeof(full.board_name));
+        }
+        std::memcpy(out_info, &full, full.struct_size);
+        return 0;
+    }
+
     int calibration_status(char *out, size_t capacity)
     {
         if (!out || !capacity)
@@ -401,7 +481,7 @@ class SdkImpl
             std::lock_guard<std::mutex> lock(disparity_mutex_);
             frame = latest_calibration_preview_;
         }
-        if (!frame || get64(frame->data() + 16) <= after)
+        if (!frame || get32(frame->data()) != 1 || get64(frame->data() + 16) <= after)
             return -EAGAIN;
         info->width = get32(frame->data() + 4);
         info->height = get32(frame->data() + 8);
@@ -413,6 +493,30 @@ class SdkImpl
         if (!jpeg || available < size)
             return -ENOSPC;
         std::memcpy(jpeg, frame->data() + 32, size);
+        return 0;
+    }
+
+    int epipolar_preview(uint64_t after, cb_calibration_preview *info, char *json,
+                         size_t *json_capacity, uint8_t *jpeg, size_t *jpeg_capacity)
+    {
+        if (!info || !json_capacity || !jpeg_capacity) return -EINVAL;
+        std::shared_ptr<std::vector<uint8_t>> frame;
+        {
+            std::lock_guard<std::mutex> lock(disparity_mutex_);
+            frame = latest_calibration_preview_;
+        }
+        if (!frame || get32(frame->data()) != 2 || get64(frame->data() + 16) <= after)
+            return -EAGAIN;
+        const size_t json_bytes = get32(frame->data() + 32), jpeg_bytes = get32(frame->data() + 36);
+        const size_t json_available = *json_capacity, jpeg_available = *jpeg_capacity;
+        *json_capacity = json_bytes + 1; *jpeg_capacity = jpeg_bytes;
+        if (!json || !jpeg || json_available <= json_bytes || jpeg_available < jpeg_bytes)
+            return -ENOSPC;
+        info->width = get32(frame->data() + 4); info->height = get32(frame->data() + 8);
+        info->camera_count = 2; info->sequence = get64(frame->data() + 16);
+        info->timestamp_monotonic_ns = get64(frame->data() + 24);
+        std::memcpy(json, frame->data() + 40, json_bytes); json[json_bytes] = 0;
+        std::memcpy(jpeg, frame->data() + 40 + json_bytes, jpeg_bytes);
         return 0;
     }
 
@@ -558,7 +662,8 @@ class SdkImpl
             if (frame)
                 emit(CB_EVENT_DISPARITY, 0, 0, frame->data(), frame->size());
             if (calibration_frame)
-                emit(CB_EVENT_CALIBRATION_PREVIEW, 0, 0, calibration_frame->data(),
+                emit(get32(calibration_frame->data()) == 2 ? CB_EVENT_EPIPOLAR_PREVIEW : CB_EVENT_CALIBRATION_PREVIEW,
+                     0, 0, calibration_frame->data(),
                      calibration_frame->size());
         }
     }
@@ -571,7 +676,7 @@ class SdkImpl
         }
         uint64_t id = get64(p);
         uint32_t total = get32(p + 12), offset = get32(p + 16);
-        if (!id || total < 36 || offset > total || n - 24 > total - offset ||
+        if (!id || total < 36 || total > 2 * 1024 * 1024 || offset > total || n - 24 > total - offset ||
             CbDisparityAssembler::crc32(p + 24, n - 24) != get32(p + 20))
         {
             calibration_bytes_.clear();
@@ -595,10 +700,14 @@ class SdkImpl
         if (calibration_bytes_.size() == total)
         {
             auto &v = calibration_bytes_;
-            if (get32(v.data()) == 1 && get64(v.data() + 16) == id && get32(v.data() + 4) > 0 &&
-                get32(v.data() + 4) <= 1280 && get32(v.data() + 8) > 0 &&
-                get32(v.data() + 8) <= 1280 && get32(v.data() + 12) == 2 && v[32] == 0xff &&
-                v[33] == 0xd8)
+            const auto version = get32(v.data());
+            const bool valid_v1 = version == 1 && v[32] == 0xff && v[33] == 0xd8;
+            const bool valid_v2 = version == 2 && v.size() >= 42 &&
+                get32(v.data() + 32) <= 512 * 1024 && get32(v.data() + 36) >= 2 &&
+                uint64_t(40) + get32(v.data() + 32) + get32(v.data() + 36) == v.size() &&
+                v[40 + get32(v.data() + 32)] == 0xff && v[41 + get32(v.data() + 32)] == 0xd8;
+            if ((valid_v1 || valid_v2) && get64(v.data() + 16) == id && get32(v.data() + 4) > 0 &&
+                get32(v.data() + 8) > 0 && get32(v.data() + 12) == 2)
             {
                 std::lock_guard<std::mutex> lock(disparity_mutex_);
                 latest_calibration_preview_ = std::make_shared<std::vector<uint8_t>>(std::move(v));
@@ -612,7 +721,8 @@ class SdkImpl
         if (type == CB_CALIBRATION_STATUS)
         {
             std::string text(reinterpret_cast<const char *>(payload), size);
-            if (text.find("\"heartbeat_ns\":") != std::string::npos)
+            const auto parsed = nlohmann::json::parse(text, nullptr, false);
+            if (parsed.is_object() && parsed.contains("heartbeat_ns"))
             {
                 std::lock_guard<std::mutex> lock(calibration_mutex_);
                 calibration_status_ = text;
@@ -670,13 +780,48 @@ class SdkImpl
         }
         if (type == CB_HELLO_RSP)
         {
-            slam_supported_ = size >= 8 && (get32(payload + 4) & CB_CAP_SLAM);
-            calibration_supported_ = size >= 8 && (get32(payload + 4) & CB_CAP_CALIBRATION);
+            const uint32_t caps = size >= 8 ? get32(payload + 4) : 0u;
+            capabilities_.store(caps, std::memory_order_release);
+            slam_supported_ = (caps & CB_CAP_SLAM) != 0;
+            calibration_supported_ = (caps & CB_CAP_CALIBRATION) != 0;
+            {
+                std::lock_guard<std::mutex> lock(state_mutex_);
+                if (size >= 4)
+                {
+                    protocol_major_ = static_cast<uint8_t>(get16(payload));
+                    protocol_minor_ = static_cast<uint8_t>(get16(payload + 2));
+                }
+                if (size >= 24)
+                {
+                    imu_odr_hz_ = get32(payload + 8);
+                    video_width_ = get32(payload + 12);
+                    video_height_ = get32(payload + 16);
+                    default_fps_ = get32(payload + 20);
+                }
+                if (size > 24)
+                {
+                    size_t len = 0;
+                    while (24 + len < size && payload[24 + len] != 0)
+                        ++len;
+                    board_name_.assign(reinterpret_cast<const char *>(payload + 24), len);
+                }
+            }
             if (!connected_.exchange(true))
             {
                 emit(CB_EVENT_CONNECTED, request_id, 0, payload, size);
                 (void)enqueue_frame(CB_STEREO_STATUS_REQ, nullptr, 0, next_request_id());
                 (void)enqueue_frame(CB_DEVICE_CONFIG_REQ, nullptr, 0, next_request_id());
+            }
+            return;
+        }
+        if (type == CB_GET_CAPS_RSP)
+        {
+            if (size >= 4)
+            {
+                const uint32_t caps = get32(payload);
+                capabilities_.store(caps, std::memory_order_release);
+                slam_supported_ = (caps & CB_CAP_SLAM) != 0;
+                calibration_supported_ = (caps & CB_CAP_CALIBRATION) != 0;
             }
             return;
         }
@@ -747,7 +892,17 @@ class SdkImpl
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
             device_name_.clear();
+            active_device_id_.clear();
+            device_serial_.clear();
+            board_name_.clear();
+            protocol_major_ = 0;
+            protocol_minor_ = 0;
+            imu_odr_hz_ = 0;
+            video_width_ = 0;
+            video_height_ = 0;
+            default_fps_ = 0;
         }
+        capabilities_.store(0, std::memory_order_release);
         slam_supported_ = false;
         calibration_supported_ = false;
         calibration_bytes_.clear();
@@ -771,19 +926,25 @@ class SdkImpl
 
     bool open_control_port()
     {
-        std::string selected;
+        CbTransportOpenOptions open_options;
+        open_options.control = true;
         {
             std::lock_guard<std::mutex> lock(state_mutex_);
-            selected = control_requested_port_.empty() ? std::string() : control_requested_port_;
+            open_options.requested_port = control_requested_port_;
+            open_options.device_id = requested_device_id_;
+            open_options.vendor_id = vendor_id_;
+            open_options.product_id = product_id_;
         }
         std::string error;
-        auto candidate = CbTransport::open(selected, true, &error);
+        auto candidate = CbTransport::open(open_options, &error);
         if (!candidate)
         {
             {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 control_port_.clear();
                 device_name_.clear();
+                active_device_id_.clear();
+                device_serial_.clear();
             }
             if (!error.empty())
                 set_error(error);
@@ -793,6 +954,8 @@ class SdkImpl
             std::lock_guard<std::mutex> lock(state_mutex_);
             control_port_ = candidate->name();
             device_name_ = candidate->device_name();
+            active_device_id_ = candidate->device_id();
+            device_serial_ = candidate->device_serial();
         }
         try
         {
@@ -963,8 +1126,18 @@ class SdkImpl
                 break;
             if (!debug_)
             {
+                CbTransportOpenOptions debug_options;
+                debug_options.requested_port = requested_port;
+                debug_options.control = false;
+                {
+                    std::lock_guard<std::mutex> lock(state_mutex_);
+                    debug_options.device_id =
+                        !active_device_id_.empty() ? active_device_id_ : requested_device_id_;
+                    debug_options.vendor_id = vendor_id_;
+                    debug_options.product_id = product_id_;
+                }
                 std::string error;
-                auto candidate = CbTransport::open(requested_port, false, &error);
+                auto candidate = CbTransport::open(debug_options, &error);
                 if (!candidate)
                 {
                     if (!error.empty())
@@ -1067,10 +1240,23 @@ class SdkImpl
     cb_event_callback callback_ = nullptr;
     void *user_ = nullptr;
     uint32_t control_baud_ = 115200;
+    uint16_t vendor_id_ = 0;
+    uint16_t product_id_ = 0;
+    std::string requested_device_id_;
+    std::string active_device_id_;
+    std::string device_serial_;
     std::string control_requested_port_;
     std::string control_port_;
     std::string debug_port_;
     std::string device_name_;
+    std::string board_name_;
+    uint8_t protocol_major_ = 0;
+    uint8_t protocol_minor_ = 0;
+    uint32_t imu_odr_hz_ = 0;
+    uint32_t video_width_ = 0;
+    uint32_t video_height_ = 0;
+    uint32_t default_fps_ = 0;
+    std::atomic<uint32_t> capabilities_{0};
     std::atomic<uint32_t> terminal_size_{0};
     std::unique_ptr<CbTransport> control_;
     std::unique_ptr<CbTransport> debug_;
@@ -1129,6 +1315,44 @@ const SdkImpl *impl(const cb_t *host)
 
 } // namespace
 
+extern "C" int cb_internal_enumerate_devices(cb_device_desc *out_devices, size_t *inout_count)
+{
+    if (!inout_count)
+        return -EINVAL;
+    return api_result(
+        [&]
+        {
+            const auto found = CbTransport::enumerate();
+            if (!out_devices || *inout_count < found.size())
+            {
+                *inout_count = found.size();
+                return found.empty() ? 0 : -ENOSPC;
+            }
+            const size_t caller_stride =
+                (!found.empty() && out_devices[0].struct_size > 0)
+                    ? std::min<size_t>(out_devices[0].struct_size, sizeof(cb_device_desc))
+                    : sizeof(cb_device_desc);
+            for (size_t i = 0; i < found.size(); ++i)
+            {
+                cb_device_desc item{};
+                item.struct_size = static_cast<uint32_t>(caller_stride);
+                item.backend = found[i].backend;
+                item.vendor_id = found[i].vendor_id;
+                item.product_id = found[i].product_id;
+                item.bus_number = found[i].bus_number;
+                item.device_address = found[i].device_address;
+                item.flags = found[i].flags;
+                copy_string(found[i].id, item.id, sizeof(item.id));
+                copy_string(found[i].serial, item.serial, sizeof(item.serial));
+                copy_string(found[i].product, item.product, sizeof(item.product));
+                copy_string(found[i].location, item.location, sizeof(item.location));
+                std::memcpy(&out_devices[i], &item, caller_stride);
+            }
+            *inout_count = found.size();
+            return 0;
+        });
+}
+
 extern "C" int cb_internal_open(const cb_config *config, cb_t **out_host)
 {
     if (!out_host)
@@ -1140,6 +1364,35 @@ extern "C" int cb_internal_open(const cb_config *config, cb_t **out_host)
     {
         auto host = std::make_unique<cb>();
         auto object = std::make_unique<SdkImpl>(*config);
+        const int result = object->open();
+        if (result)
+            return result;
+        host->impl = object.release();
+        *out_host = host.release();
+        return 0;
+    }
+    catch (const std::bad_alloc &)
+    {
+        return -ENOMEM;
+    }
+    catch (...)
+    {
+        return -EIO;
+    }
+}
+
+extern "C" int cb_internal_open_ex(const cb_open_options *options, cb_t **out_host)
+{
+    const size_t min_size = offsetof(cb_open_options, user) + sizeof(void *);
+    if (!out_host)
+        return -EINVAL;
+    *out_host = nullptr;
+    if (!options || options->struct_size < min_size)
+        return -EINVAL;
+    try
+    {
+        auto host = std::make_unique<cb>();
+        auto object = std::make_unique<SdkImpl>(*options);
         const int result = object->open();
         if (result)
             return result;
@@ -1243,6 +1496,30 @@ extern "C" int cb_internal_copy_device_name(const cb_t *host, char *out, size_t 
 {
     const auto *object = impl(host);
     return object ? object->copy_device_name(out, capacity) : -EINVAL;
+}
+
+extern "C" int cb_internal_copy_device_id(const cb_t *host, char *out, size_t capacity)
+{
+    const auto *object = impl(host);
+    return object ? object->copy_device_id(out, capacity) : -EINVAL;
+}
+
+extern "C" int cb_internal_copy_device_serial(const cb_t *host, char *out, size_t capacity)
+{
+    const auto *object = impl(host);
+    return object ? object->copy_device_serial(out, capacity) : -EINVAL;
+}
+
+extern "C" int cb_internal_get_device_info(const cb_t *host, cb_device_info *out_info)
+{
+    const auto *object = impl(host);
+    return object ? object->get_device_info(out_info) : -EINVAL;
+}
+
+extern "C" uint32_t cb_internal_capabilities(const cb_t *host)
+{
+    const auto *object = impl(host);
+    return object ? object->capabilities() : 0u;
 }
 
 extern "C" int cb_internal_copy_metrics(const cb_t *host, char *out, size_t capacity)
@@ -1443,6 +1720,41 @@ extern "C" int cb_request_calibration_report(cb_t *host, enum cb_calibration_rep
         const auto body = json.str();
         return cb_internal_request(host, CB_CALIBRATION_COMMAND,
                                    reinterpret_cast<const uint8_t *>(body.data()), body.size(), id);
+    });
+}
+
+extern "C" int cb_get_epipolar_preview(cb_t *host, uint64_t after, cb_calibration_preview *info,
+                                       char *json, size_t *json_size, uint8_t *jpeg, size_t *jpeg_size)
+{
+    auto *object = impl(host);
+    return api_result([&] { return object ? object->epipolar_preview(after, info, json, json_size, jpeg, jpeg_size) : -EINVAL; });
+}
+
+extern "C" int cb_epipolar_command(cb_t *host, enum cb_epipolar_action action,
+                                   const cb_epipolar_options *options, uint64_t id)
+{
+    return api_result([&] {
+        if (!cb_connected(host)) return -ENOTCONN;
+        cb_device_info device{}; device.struct_size = sizeof(device);
+        const int info_status = cb_get_device_info(host, &device);
+        if (info_status) return info_status;
+        if (!(device.capabilities & CB_CAP_EPIPOLAR_VALIDATION)) return -ENOTSUP;
+        static const char *names[] = {"epipolar_status", "epipolar_start", "epipolar_pause",
+            "epipolar_resume", "epipolar_clear", "epipolar_stop"};
+        if (action < CB_EPIPOLAR_STATUS || action > CB_EPIPOLAR_STOP) return -EINVAL;
+        nlohmann::json command = {{"action", names[action]}};
+        if (action == CB_EPIPOLAR_START) {
+            if (!options || options->struct_size < sizeof(cb_epipolar_options) ||
+                !options->tag_rows || !options->tag_cols ||
+                uint64_t(options->tag_rows) * options->tag_cols < 2 ||
+                uint64_t(options->tag_rows) * options->tag_cols > 587 ||
+                !std::isfinite(options->tag_spacing) || options->tag_spacing < 0) return -EINVAL;
+            command["rows"] = options->tag_rows; command["cols"] = options->tag_cols;
+            command["spacing"] = options->tag_spacing;
+        }
+        const auto body = command.dump();
+        return cb_internal_request(host, CB_CALIBRATION_COMMAND,
+            reinterpret_cast<const uint8_t *>(body.data()), body.size(), id);
     });
 }
 

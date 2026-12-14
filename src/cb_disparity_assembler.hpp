@@ -76,24 +76,34 @@ class CbDisparityAssembler
             return {};
         }
         bytes_.insert(bytes_.end(), p + 24, p + n);
-        // Validate geometry as soon as its header arrives; never reserve an
-        // untrusted advertised total before receiving its actual contents.
         if (bytes_.size() >= 64)
         {
             const auto version = u32(bytes_.data());
-            const uint32_t header = version == 3 ? 80 : 64;
-            const auto width = u32(bytes_.data() + 28), height = u32(bytes_.data() + 32);
-            if ((version != 2 && version != 3) || total_ < header || !width || !height ||
-                width > ((total_ - header) / 4) / height ||
-                uint64_t(width) * height * 4 != total_ - header)
+            if (version < 2 || total_ > 16u * 1024u * 1024u)
             {
                 reset();
                 return {};
             }
+            if (version == 2 || bytes_.size() >= 80)
+            {
+                const uint32_t header = version == 2 ? 64u : u32(bytes_.data() + 76);
+                const auto width = u32(bytes_.data() + 28), height = u32(bytes_.data() + 32);
+                const bool bad_header =
+                    (version == 3 && header != 80u) || (version >= 3 && header < 80u);
+                const bool bad_total =
+                    bad_header || total_ < header || !width || !height ||
+                    width > ((total_ - header) / 4) / height ||
+                    (version <= 3 && uint64_t(width) * height * 4 != total_ - header);
+                if (bad_total)
+                {
+                    reset();
+                    return {};
+                }
+            }
         }
         if (bytes_.size() != total_)
             return {};
-        if ((u32(bytes_.data()) != 2 && u32(bytes_.data()) != CB_DISPARITY_FRAME_VERSION) ||
+        if (u32(bytes_.data()) < 2 ||
             u32(bytes_.data() + 52) != CB_DISPARITY_FP16 || u32(bytes_.data() + 4) != generation_ ||
             u64(bytes_.data() + 8) != id_)
         {

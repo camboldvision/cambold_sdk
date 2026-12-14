@@ -32,6 +32,14 @@ bool same_graph(const MapSnapshot &a, const MapSnapshot &b)
             return false;
     return true;
 }
+const std::shared_ptr<const std::vector<DensePoint>> &layer_points(const MapNode &node, MapGeometry geometry)
+{
+    return geometry == MapGeometry::Sparse ? node.sparse_points : node.points;
+}
+const std::shared_ptr<const std::vector<DensePoint>> &legacy_points(const MapNode &node)
+{
+    return node.points && !node.points->empty() ? node.points : node.sparse_points;
+}
 } // namespace
 void Server::reset_map_sync()
 {
@@ -118,6 +126,18 @@ void Server::map_feedback(const Json &j)
         else if (u.action == MapAction::PoseBatch)
             for (const auto &pose : t.pose_updates)
                 map_known_[pose.id] = pose.node;
+        else if (u.action == MapAction::Upsert && map_layers_)
+        {
+            auto &known = map_known_[u.id];
+            if (!map_snapshots_) known.pose = u.node.pose;
+            (u.geometry == MapGeometry::Sparse ? known.sparse_points : known.points) = layer_points(u.node, u.geometry);
+        }
+        else if (u.action == MapAction::Upsert)
+        {
+            auto &known = map_known_[u.id];
+            if (!map_snapshots_) known.pose = u.node.pose;
+            known.points = legacy_points(u.node);
+        }
         else
             map_known_[u.id] = u.node;
         map_transfers_.pop_front();
@@ -161,18 +181,24 @@ std::optional<Frame> Server::next_map_frame()
                     map_updates_.push_back({MapAction::Graph, 0, map_->revision, {}, map_});
                 if (dense)
                 {
-                    std::map<std::uint64_t, std::shared_ptr<const std::vector<DensePoint>>> promised;
+                    std::map<std::pair<std::uint64_t, MapGeometry>, std::shared_ptr<const std::vector<DensePoint>>> promised;
                     for (const auto &t : map_transfers_)
                         if (t.update.action == MapAction::Upsert)
-                            promised[t.update.id] = t.update.node.points;
+                            promised[{t.update.id, t.update.geometry}] = map_layers_
+                                ? layer_points(t.update.node, t.update.geometry) : legacy_points(t.update.node);
                     for (auto it = map_->nodes.rbegin(); it != map_->nodes.rend(); ++it)
                     {
-                        const auto queued = promised.find(it->first);
                         const auto old = map_known_.find(it->first);
-                        const auto points = queued != promised.end() ? queued->second :
-                            old == map_known_.end() ? nullptr : old->second.points;
-                        if (points != it->second.points)
-                            map_updates_.push_back({MapAction::Upsert, it->first, map_->revision, it->second});
+                        for (const auto geometry : {MapGeometry::Sparse, MapGeometry::Dense})
+                        {
+                            if (!map_layers_ && geometry == MapGeometry::Sparse) continue;
+                            const auto queued = promised.find({it->first, geometry});
+                            const auto points = queued != promised.end() ? queued->second :
+                                old == map_known_.end() ? nullptr : layer_points(old->second, geometry);
+                            const auto &next = map_layers_ ? layer_points(it->second, geometry) : legacy_points(it->second);
+                            if (points != next)
+                                map_updates_.push_back({MapAction::Upsert, it->first, map_->revision, it->second, {}, geometry});
+                        }
                     }
                 }
             }
@@ -185,7 +211,7 @@ std::optional<Frame> Server::next_map_frame()
                 for (auto it = map_->nodes.rbegin(); it != map_->nodes.rend(); ++it)
                 {
                     const auto old = map_known_.find(it->first);
-                    if (old == map_known_.end() || (dense && old->second.points != it->second.points))
+                    if (old == map_known_.end() || (dense && old->second.points != legacy_points(it->second)))
                         map_updates_.push_back({MapAction::Upsert, it->first, map_->revision, it->second});
                     else if (!same_pose(old->second.pose, it->second.pose))
                         poses.push_back({MapAction::Pose, it->first, map_->revision, it->second});
@@ -244,6 +270,8 @@ std::optional<Frame> Server::next_map_frame()
     d.pose = u.node.pose;
     d.pose.id = u.id;
     d.action = u.action;
+    d.geometry = u.geometry;
+    const auto &points = map_layers_ ? layer_points(u.node, u.geometry) : legacy_points(u.node);
     auto metadata_size = header_size + map_delta_header_size +
         (u.action == MapAction::PoseBatch ? t.pose_updates.size() * map_pose_wire_size : 0);
     // Wait for a complete chunk's budget. Emitting one point/pose whenever a
@@ -251,9 +279,9 @@ std::optional<Frame> Server::next_map_frame()
     if (u.action == MapAction::Graph)
         metadata_size += std::min((payload_limit_ - map_delta_header_size) / map_pose_wire_size,
                                    t.graph_poses.size() - t.offset) * map_pose_wire_size;
-    else if (u.action == MapAction::Upsert && dense && u.node.points)
+    else if (u.action == MapAction::Upsert && dense && points)
         metadata_size += std::min((payload_limit_ - map_delta_header_size) / 16,
-                                   u.node.points->size() - t.offset) * 16;
+                                   points->size() - t.offset) * 16;
     if (tokens_ < metadata_size) return {};
     const auto available = std::min<double>(payload_limit_, tokens_ - header_size);
     if (u.action == MapAction::Graph)
@@ -274,15 +302,15 @@ std::optional<Frame> Server::next_map_frame()
             d.poses.back().id = pose.id;
         }
     }
-    else if (u.action == MapAction::Upsert && dense && u.node.points)
+    else if (u.action == MapAction::Upsert && dense && points)
     {
-        if (u.node.points->size() > dense_point_limit)
+        if (points->size() > dense_point_limit)
             throw std::runtime_error("Map node exceeds per-node wire limit");
-        d.total = std::uint32_t(u.node.points->size());
+        d.total = std::uint32_t(points->size());
         d.offset = std::uint32_t(t.offset);
         const auto n = std::min<std::size_t>((std::size_t(available) - map_delta_header_size) / 16, d.total - t.offset);
         if (d.total != t.offset && !n) return {};
-        d.points.assign(u.node.points->begin() + t.offset, u.node.points->begin() + t.offset + n);
+        d.points.assign(points->begin() + t.offset, points->begin() + t.offset + n);
     }
     Frame f;
     f.type = MapDeltaData;

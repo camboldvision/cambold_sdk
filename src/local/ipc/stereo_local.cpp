@@ -153,7 +153,7 @@ void StereoServer::run()
 {
     std::vector<int> peers;
     std::uint64_t revision = 0, guard = 0;
-    bool lease_dense = true;
+    bool lease_dense = true, lease_diagnostic = false;
     while (!stop_)
     {
         pollfd listen{listener_, POLLIN, 0};
@@ -170,11 +170,11 @@ void StereoServer::run()
                 Reply response{};
                 const auto size = recv(*i, request, sizeof(request), MSG_TRUNC);
                 response.status = size != sizeof(request) || request[0] != stereo_magic ||
-                                          request[1] != stereo_version || request[2] > 1
+                                          request[1] != stereo_version || request[2] > 1 || lease_diagnostic
                                       ? -EINVAL
                                   : peers.size() > 1 && bool(request[2]) != lease_dense
                                       ? -EBUSY
-                                      : lease_(true, request[2] != 0);
+                                      : lease_(true, request[2] != 0, false);
                 if (!response.status)
                     lease_dense = request[2] != 0;
                 (void)send(*i, &response, sizeof(response), MSG_NOSIGNAL);
@@ -189,7 +189,7 @@ void StereoServer::run()
         }
         if (peers.empty() && demand_.exchange(false))
         {
-            (void)lease_(false, true);
+            (void)lease_(false, lease_dense, lease_diagnostic);
             revision = 0;
         }
         if (listen.revents & POLLIN)
@@ -213,13 +213,16 @@ void StereoServer::run()
                     // The old two-word handshake requests dense RGB-D. A third word
                     // selects rectification-only (0) or dense (1) for the SLAM lease.
                     const bool dense = bytes == sizeof(std::uint32_t) * 2 || request.operation == 1;
-                    const int result = bytes == sizeof(std::uint32_t) * 3 && request.operation > 1
+                    const bool diagnostic = bytes == sizeof(std::uint32_t) * 3 && request.operation == 2;
+                    const int result = bytes == sizeof(std::uint32_t) * 3 && request.operation > 2
                                            ? -EINVAL
-                                       : peers.empty()        ? lease_(true, dense)
-                                       : dense == lease_dense ? 0
+                                       : peers.empty()        ? lease_(true, dense, diagnostic)
+                                       : dense == lease_dense && diagnostic == lease_diagnostic ? 0
                                                               : -EBUSY;
-                    if (!result)
+                    if (!result) {
                         lease_dense = dense;
+                        lease_diagnostic = diagnostic;
+                    }
                     reply(peer, result, memory_, memory_size_);
                     if (!result)
                     {
@@ -349,7 +352,7 @@ void StereoServer::run()
     for (int peer : peers)
         close(peer);
     if (demand_.exchange(false))
-        (void)lease_(false, true);
+        (void)lease_(false, lease_dense, lease_diagnostic);
 }
 StereoConfiguration stereo_configuration(const StereoSettings *desired, const std::string &path)
 {
@@ -411,7 +414,7 @@ StereoConfiguration stereo_configuration(const StereoSettings *desired, const st
         throw;
     }
 }
-StereoClient::StereoClient(const std::string &path, bool dense)
+StereoClient::StereoClient(const std::string &path, bool dense, bool diagnostic)
 {
     try
     {
@@ -420,7 +423,7 @@ StereoClient::StereoClient(const std::string &path, bool dense)
         auto a = address(path);
         if (socket_ < 0 || connect(socket_, reinterpret_cast<sockaddr *>(&a), sizeof(a)))
             throw std::runtime_error("Cannot connect to rectified stereo IPC: " + path);
-        std::uint32_t hello[3]{stereo_magic, stereo_version, dense ? 1u : 0u};
+        std::uint32_t hello[3]{stereo_magic, stereo_version, diagnostic ? 2u : dense ? 1u : 0u};
         if (send(socket_, hello, sizeof(hello), MSG_NOSIGNAL) != sizeof(hello))
             throw std::runtime_error("Stereo IPC handshake write failed");
         pollfd p{socket_, POLLIN, 0};

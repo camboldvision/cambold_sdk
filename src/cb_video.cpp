@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 #include "cb_native_video.hpp"
+#include "cb_internal.h"
 #include "cb_sdk.h"
 
 #include <cerrno>
@@ -25,7 +26,8 @@ static void copy_error(char *out, size_t capacity, const std::string &error)
     out[count] = '\0';
 }
 
-int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc)
+static int video_open_impl(cb_video_frame_callback callback, void *user,
+                           const CbVideoSession::Options &options, cb_video_t **out_uvc)
 {
     if (!out_uvc)
         return -EINVAL;
@@ -34,11 +36,8 @@ int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc)
     {
         auto owner = std::make_unique<cb_video>();
         auto *uvc = owner.get();
-        if (config)
-        {
-            uvc->callback = config->callback;
-            uvc->user = config->user;
-        }
+        uvc->callback = callback;
+        uvc->user = user;
         uvc->session = std::make_unique<CbVideoSession>(
             [uvc](CbVideoSession::Frame &&source)
             {
@@ -55,7 +54,8 @@ int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc)
                 frame.exposure_us[0] = source.exposure_us[0];
                 frame.exposure_us[1] = source.exposure_us[1];
                 uvc->callback(&frame, uvc->user);
-            });
+            },
+            options);
         *out_uvc = owner.release();
         return 0;
     }
@@ -67,6 +67,38 @@ int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc)
     {
         return -EIO;
     }
+}
+
+int cb_video_open(const cb_video_config *config, cb_video_t **out_uvc)
+{
+    CbVideoSession::Options options;
+    return video_open_impl(config ? config->callback : nullptr, config ? config->user : nullptr,
+                           options, out_uvc);
+}
+
+int cb_video_open_ex(const cb_video_open_options *options, cb_video_t **out_uvc)
+{
+    const size_t min_size = offsetof(cb_video_open_options, user) + sizeof(void *);
+    if (!options || !out_uvc || options->struct_size < min_size)
+        return -EINVAL;
+    CbVideoSession::Options session_options;
+    if (options->device_id && options->device_id[0] != '\0')
+    {
+        session_options.device_id = options->device_id;
+    }
+    else if (options->host)
+    {
+        char id_buf[128]{};
+        if (cb_internal_copy_device_id(options->host, id_buf, sizeof(id_buf)) > 0)
+            session_options.device_id = id_buf;
+        else if (cb_internal_copy_device_serial(options->host, id_buf, sizeof(id_buf)) > 0)
+            session_options.device_id = id_buf;
+    }
+    session_options.preferred_width = options->preferred_width;
+    session_options.preferred_height = options->preferred_height;
+    session_options.vendor_id = options->vendor_id;
+    session_options.product_id = options->product_id;
+    return video_open_impl(options->callback, options->user, session_options, out_uvc);
 }
 
 int cb_video_start(cb_video_t *uvc, char *error, size_t error_capacity)
