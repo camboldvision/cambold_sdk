@@ -113,6 +113,8 @@ void Server::disconnect()
 void Server::state(Json values)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (values.contains("map_mode_pending"))
+        last_status_ = 0; // Send the mode transition at the next link tick.
     const auto state = values.find("state");
     if (state != values.end() && state->is_string() &&
         (*state == "IDLE" || *state == "ERROR" || *state == "WAITING_CALIBRATION"))
@@ -250,6 +252,7 @@ void Server::complete(std::uint64_t id, bool success, const std::string &message
                          {"status", success ? "completed" : "failed"},
                          {"message", message}};
             op.result.update(values);
+            op.result["command"] = op.task.name;
             if (session_)
                 queue_json(OperationEvent, op.result, op.session == session_ ? op.request : 0);
             return;
@@ -313,7 +316,7 @@ void Server::receive(const Frame &f)
                                 {"capabilities",
                                  {"pose", "imu_calibrated", "map_keyframes", "keyframe_poses",
                                   "features_left", "image_rectified_left", "dense_map",
-                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator"}}};
+                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode"}}};
             }
             auto result = hello_reply_;
             result.update(status_locked());
@@ -439,7 +442,7 @@ void Server::receive(const Frame &f)
         {
             const auto name = j.at("command").get<std::string>();
             if (name != "START" && name != "STOP" && name != "RESET" && name != "MAP_LIST" &&
-                name != "SET_PROCESSING" && name != "SET_ELEVATOR")
+                name != "SET_PROCESSING" && name != "SET_ELEVATOR" && name != "SET_MAP_MODE")
             {
                 queue_json(Error, {{"code", "UNSUPPORTED"}, {"message", "Unknown example command"}},
                            f.request_id);
@@ -483,7 +486,8 @@ void Server::receive(const Frame &f)
             op.time = now;
             op.session = session_;
             op.request = f.request_id;
-            op.reply = {{"status", "accepted"}, {"operation_id", id_string(op.task.operation)}};
+            op.reply = {{"status", "accepted"}, {"operation_id", id_string(op.task.operation)},
+                        {"command", name}};
             command_(op.task);
             queue_json(CommandReply, op.reply, f.request_id);
             operations_.push_back(std::move(op));

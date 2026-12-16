@@ -237,6 +237,16 @@ ends after stop/failure, but upload is not automatically restored. LOCAL has no
 such restriction, and the algorithm's internal IMU continues running. Sparse
 SLAM can run alongside independent depth preview.
 
+When `state.capabilities` includes `runtime_map_mode`, call
+`cb_slam_set_map_mode(camera, CB_SLAM_LOCALIZATION)` to freeze the current
+map or pass `CB_SLAM_RESUME` to extend it in place. VIO, the map name,
+`run_id` and `epoch` stay unchanged. Wait for the first keyframe on a new
+map. An existing map must be localized before mapping can write to it.
+Zero means queued. Check `state.last_result`, wait for `map_mode_pending`
+to clear and verify `map_mode`. If `map_pending_save` is true, stop normally
+and check `map_saved` even in localization mode. Stop before switching maps
+or starting a new one.
+
 `cb_slam_set_processing(camera, backend_enabled, dense_reconstruction)` selects
 the next run's settings while idle and switches modes while running. Disabling
 the backend also disables dense reconstruction; frontend poses continue and the

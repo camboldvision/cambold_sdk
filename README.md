@@ -203,6 +203,14 @@ IMU 和深度；其 SLAM 会话在当前控制连接释放后重试。USB 后端
 持续运行，其他本地连接的 IMU 订阅不受 USB 策略影响。稀疏 SLAM 与独立深度预览
 可同时使用。
 
+`state.capabilities` 包含 `runtime_map_mode` 时，运行中可调用
+`cb_slam_set_map_mode(camera, CB_SLAM_LOCALIZATION)` 冻结当前地图，或传
+`CB_SLAM_RESUME` 继续建图。切换保留 VIO、地图名、`run_id` 和 `epoch`。
+新地图需先生成关键帧。加载已有地图后，续图需等重定位成功才写入原库。
+返回 0 表示已排队。检查 `state.last_result`，并等待 `map_mode_pending` 清除、
+`map_mode` 与目标一致。切到纯定位会保留已建内容，`map_pending_save` 为真时
+仍需正常停止并确认 `map_saved`。换图或重新建图需先停止。
+
 `cb_slam_set_processing(camera, backend_enabled, dense_reconstruction)` 在空闲时设置
 下次启动的选项，在运行中切换处理模式。关闭后端时自动关闭稠密重建，前端位姿
 继续输出；再次开启后端会继续使用已有地图。调用成功表示命令已排队，完成结果

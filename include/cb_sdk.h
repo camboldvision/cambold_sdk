@@ -393,8 +393,8 @@ extern "C"
 
     /* SLAM uses the same SDK bulk connection; the user's ACM remains free.
        Commands are asynchronous: inspect state.last_result in get_json/poll_json
-       for board acceptance/completion and errors. Map selection is fixed for
-       each run; processing can change through cb_slam_set_processing().
+       for board acceptance/completion and errors. The map name is fixed for
+       each run. Map mode and processing can change independently.
        Dense reconstruction blocks USB SDK IMU upload; LOCAL and internal VIO
        IMU remain active. Sparse mode does not request the depth network.
        START may automatically apply the map's camera configuration. Command and
@@ -415,6 +415,12 @@ extern "C"
     } cb_slam_options;
     int cb_slam_start(cb_t *, const cb_slam_options *);
     int cb_slam_stop(cb_t *);
+    /* Requires runtime_map_mode. Switch the active map to CB_SLAM_LOCALIZATION
+       or CB_SLAM_RESUME. VIO, run_id and epoch are preserved. Resume waits for
+       alignment on an unlocalized map. STOP saves prior mapping work even if
+       the final mode is localization. Observe map_mode_pending, map_mode,
+       map_pending_save and last_result in SLAM JSON. */
+    int cb_slam_set_map_mode(cb_t *, uint32_t map_mode);
     /* Set defaults while idle, or switch processing during a run without
        resetting VIO or discarding the map. Disabling the backend also disables
        dense reconstruction. Re-enabling resumes the retained backend/map.

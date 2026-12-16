@@ -1619,6 +1619,14 @@ extern "C" int cb_slam_stop(cb_t *h)
 {
     return slam_command(h, [](CbSlam &s) { s.client().command("STOP"); });
 }
+extern "C" int cb_slam_set_map_mode(cb_t *h, uint32_t mode)
+{
+    if (mode != CB_SLAM_RESUME && mode != CB_SLAM_LOCALIZATION)
+        return -EINVAL;
+    return slam_command(h, [&](CbSlam &s)
+                        { s.client().command("SET_MAP_MODE",
+                                             {{"map_mode", mode == CB_SLAM_RESUME ? "resume" : "localization"}}); });
+}
 extern "C" int cb_slam_set_processing(cb_t *h, int backend_enabled, int dense_reconstruction)
 {
     return slam_command(h, [&](CbSlam &s)
