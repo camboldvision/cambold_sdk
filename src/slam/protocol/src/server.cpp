@@ -113,8 +113,8 @@ void Server::disconnect()
 void Server::state(Json values)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (values.contains("map_mode_pending"))
-        last_status_ = 0; // Send the mode transition at the next link tick.
+    if (values.contains("map_mode_pending") || values.contains("map_saving"))
+        last_status_ = 0; // Send the map operation state at the next link tick.
     const auto state = values.find("state");
     if (state != values.end() && state->is_string() &&
         (*state == "IDLE" || *state == "ERROR" || *state == "WAITING_CALIBRATION"))
@@ -316,7 +316,7 @@ void Server::receive(const Frame &f)
                                 {"capabilities",
                                  {"pose", "imu_calibrated", "map_keyframes", "keyframe_poses",
                                   "features_left", "image_rectified_left", "dense_map",
-                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode"}}};
+                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode", "runtime_map_save"}}};
             }
             auto result = hello_reply_;
             result.update(status_locked());
@@ -442,7 +442,7 @@ void Server::receive(const Frame &f)
         {
             const auto name = j.at("command").get<std::string>();
             if (name != "START" && name != "STOP" && name != "RESET" && name != "MAP_LIST" &&
-                name != "SET_PROCESSING" && name != "SET_ELEVATOR" && name != "SET_MAP_MODE")
+                name != "SET_PROCESSING" && name != "SET_ELEVATOR" && name != "SET_MAP_MODE" && name != "SAVE_MAP")
             {
                 queue_json(Error, {{"code", "UNSUPPORTED"}, {"message", "Unknown example command"}},
                            f.request_id);

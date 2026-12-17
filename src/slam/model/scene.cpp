@@ -255,7 +255,7 @@ void Scene::accept(const svio::Frame &frame)
                 state_.update(j);
                 return;
             }
-            // Catalog refreshes run automatically after STOP. Their queued
+            // Catalog refreshes run automatically after a save. Their queued
             // acknowledgements must not displace the user's completion result.
             if ((frame.type == svio::CommandReply || frame.type == svio::OperationReply) &&
                 j.value("command", std::string()) == "MAP_LIST" &&

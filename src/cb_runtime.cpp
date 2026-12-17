@@ -1619,6 +1619,10 @@ extern "C" int cb_slam_stop(cb_t *h)
 {
     return slam_command(h, [](CbSlam &s) { s.client().command("STOP"); });
 }
+extern "C" int cb_slam_save_map(cb_t *h)
+{
+    return slam_command(h, [](CbSlam &s) { s.client().command("SAVE_MAP"); });
+}
 extern "C" int cb_slam_set_map_mode(cb_t *h, uint32_t mode)
 {
     if (mode != CB_SLAM_RESUME && mode != CB_SLAM_LOCALIZATION)

@@ -208,8 +208,14 @@ IMU 和深度；其 SLAM 会话在当前控制连接释放后重试。USB 后端
 `CB_SLAM_RESUME` 继续建图。切换保留 VIO、地图名、`run_id` 和 `epoch`。
 新地图需先生成关键帧。加载已有地图后，续图需等重定位成功才写入原库。
 返回 0 表示已排队。检查 `state.last_result`，并等待 `map_mode_pending` 清除、
-`map_mode` 与目标一致。切到纯定位会保留已建内容，`map_pending_save` 为真时
-仍需正常停止并确认 `map_saved`。换图或重新建图需先停止。
+`map_mode` 与目标一致。切到纯定位会保留已建内容。换图或重新建图需先停止。
+
+当 `state.capabilities` 包含 `runtime_map_save` 且 `state.map_pending_save` 为真时，
+调用 `cb_slam_save_map(camera)` 可保存当前地图，SLAM 持续运行，模式不变。
+返回 0 表示已排队。`state.map_saving` 表示正在保存。查看 `state.last_result`
+中 `SAVE_MAP` 的结果，成功后 `state.map_save_count` 加一，地图列表自动刷新。
+新数据可立即使 `map_pending_save` 再次变为真。后续保存继续写同一文件，
+正常调用 `cb_slam_stop(camera)` 仍会保存剩余更新。
 
 `cb_slam_set_processing(camera, backend_enabled, dense_reconstruction)` 在空闲时设置
 下次启动的选项，在运行中切换处理模式。关闭后端时自动关闭稠密重建，前端位姿

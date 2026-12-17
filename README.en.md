@@ -243,9 +243,16 @@ map or pass `CB_SLAM_RESUME` to extend it in place. VIO, the map name,
 `run_id` and `epoch` stay unchanged. Wait for the first keyframe on a new
 map. An existing map must be localized before mapping can write to it.
 Zero means queued. Check `state.last_result`, wait for `map_mode_pending`
-to clear and verify `map_mode`. If `map_pending_save` is true, stop normally
-and check `map_saved` even in localization mode. Stop before switching maps
-or starting a new one.
+to clear and verify `map_mode`. Localization retains earlier mapping work.
+Stop before switching maps or starting a new one.
+
+When `state.capabilities` includes `runtime_map_save` and `state.map_pending_save`
+is true, call `cb_slam_save_map(camera)` to save without stopping SLAM or changing
+mode. Zero means queued. `state.map_saving` indicates a save in progress.
+Check `state.last_result` for the `SAVE_MAP` result. Each successful request
+increments `state.map_save_count` and refreshes the map list. New observations
+can set `map_pending_save` again immediately. Later saves use the same file.
+A normal `cb_slam_stop(camera)` still saves any remaining updates.
 
 `cb_slam_set_processing(camera, backend_enabled, dense_reconstruction)` selects
 the next run's settings while idle and switches modes while running. Disabling

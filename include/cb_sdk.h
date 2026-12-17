@@ -415,6 +415,10 @@ extern "C"
     } cb_slam_options;
     int cb_slam_start(cb_t *, const cb_slam_options *);
     int cb_slam_stop(cb_t *);
+    /* Requires runtime_map_save. Save pending mapping work without stopping
+       SLAM or changing the map mode. Observe map_saving, map_save_count and
+       last_result in SLAM JSON. STOP still saves any later updates. */
+    int cb_slam_save_map(cb_t *);
     /* Requires runtime_map_mode. Switch the active map to CB_SLAM_LOCALIZATION
        or CB_SLAM_RESUME. VIO, run_id and epoch are preserved. Resume waits for
        alignment on an unlocalized map. STOP saves prior mapping work even if
