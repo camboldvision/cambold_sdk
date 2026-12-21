@@ -4,7 +4,7 @@
 
 CamBold SDK provides the same C API for desktop applications and applications
 running on the camera. Include `cb_sdk.h` and link `CamBold::SDK` to control the
-camera and receive JPEG images, IMU samples, synchronized disparity and color,
+camera and receive JPEG images, rectified stereo pairs, IMU samples, synchronized disparity and color,
 SLAM poses, and maps. Public functions use the `cb_*` prefix; constants use `CB_*`.
 
 ## Source layout
@@ -38,7 +38,7 @@ target_link_libraries(my_camera_app PRIVATE CamBold::SDK)
 
 `CB_SDK_BACKEND` selects the transport:
 
-| Backend | Application runs on | Control, IMU, disparity, SLAM | Images |
+| Backend | Application runs on | Control, IMU, rectified stereo, disparity, SLAM | Raw images |
 | --- | --- | --- | --- |
 | `USB` | Windows, Linux, or macOS computer | USB bulk | Raw UVC MJPEG: Windows Media Foundation; libuvc + libusb on Linux/macOS |
 | `LOCAL` | The camera's Linux system | `/run/soc-camera/sdk.sock` | JPEG from the capture service's shared memory |
@@ -70,11 +70,12 @@ cmake -S cambold_sdk -B build/local -G Ninja -DCMAKE_TOOLCHAIN_FILE=/path/to/aar
 cmake --build build/local
 ```
 
-Example arguments are duration in seconds, IMU enabled, video enabled, and depth enabled:
+Arguments select duration in seconds, IMU, raw video, depth and the optional rectified format (0 off, 1 grayscale, 3 RGB). The last example streams rectified grayscale pairs with IMU.
 
 ```sh
 cb_camera_example 10 1 1 0
 cb_camera_example 10 0 1 1
+cb_camera_example 10 1 0 0 1
 ```
 
 Without a duration, press Ctrl+C to stop. The example prints the device name,
@@ -118,12 +119,25 @@ applications using the camera first. See the
 | Settings and capabilities | `cb_request_device_config`, `cb_decode_device_config`, `cb_set_frame_rate` |
 | JPEG | `cb_video_open`, `cb_video_open_ex`, `cb_video_start/stop/close`, `cb_video_frame` callback |
 | IMU | `cb_set_imu_output`, `CB_EVENT_IMU_BATCH`, `cb_decode_imu_batch` |
+| Rectified stereo | `cb_set_rectified_stereo`, `cb_get_rectified_stereo`, `cb_decode_rectified_stereo` |
 | Depth and color | `cb_set_disparity_enabled`, `cb_get_disparity` |
 | Disparity filtering | `cb_set_disparity_filter_enabled`; query `CB_STEREO_FILTER_SUPPORTED/ENABLED` in stereo status |
 | Projection and 3D coordinates | `cb_set_disparity_config_v2`, `cb_set_disparity_config_ex`, `cb_disparity_to_point` |
-| SLAM | `cb_slam_start/stop`, `cb_slam_set_processing`, `cb_slam_set_elevator`, `cb_slam_get_pose`, `cb_slam_poll_json` |
+| SLAM | `cb_slam_start/stop`, `cb_slam_start_with_hfnet`, `cb_slam_set_processing`, `cb_slam_set_elevator`, `cb_slam_get_pose`, `cb_slam_poll_json` |
 | Calibration | `cb_calibration_command`, `cb_get_calibration_status`, `cb_get_calibration_preview`, `cb_request_calibration_report` |
+| Byte stream | `cb_passthrough_open`, `cb_passthrough_read`, `cb_passthrough_write`, `cb_passthrough_close` |
 | System and terminal | `cb_request_metrics`, `cb_debug_open/read/write/close` |
+
+Once the SLAM connection is ready, start CPU feature processing with
+
+```c
+cb_slam_options options = {"office_orb", CB_SLAM_NEW, 0};
+int rc = cb_slam_start_with_hfnet(host, &options, 0);
+```
+
+The last argument selects CPU FAST, LK optical flow and ORB bag-of-words retrieval (0) or HFNet (1, the default for `cb_slam_start`). Dense reconstruction and separate depth previews can still use the NPU. The choice is fixed until STOP. Reopen a map with the same feature mode. CPU mode returns `-ENOTSUP` when the service lacks `start_fast_orb`.
+
+A zero return means the request was submitted. Use `cb_slam_poll_json` to inspect `state.feature_mode` (`hfnet` or `fast_orb`), `state.feature_profile` and the final state. Check `state.error_code`, `state.last_error` and `state.last_result.message` for failures. Update both SLAM and the capture service to receive detailed diagnostics.
 
 Image, IMU, depth, and pose timestamps use the camera's `CLOCK_MONOTONIC` in
 nanoseconds. Image timestamps are exposure midpoints. Depth and synchronized RGB
@@ -164,10 +178,23 @@ To install the SDK, run `cmake --install build/usb --prefix /path/to/sdk`. Set
 `CamBold::SDK`. Installed libraries are specific to the selected platform and
 backend; distribute the source directory for cross-platform builds.
 
+### Getting rectified left and right images
+
+SDK 1.2 supports calibrated cameras advertising `CB_CAP_RECTIFIED_STEREO` over USB and LOCAL. The stream uses the current camera geometry and does not start depth inference, SLAM or UVC. Stop streaming before changing stereo geometry.
+
+1. After connecting, call `cb_set_rectified_stereo(camera, CB_RECTIFIED_GRAY8, id)` or select `CB_RECTIFIED_RGB24`. Older firmware returns `-ENOTSUP`. Check the matching `CB_EVENT_RESULT` after queuing the request.
+2. Poll with `cb_get_rectified_stereo(camera, after_id, &info, left, left_capacity, right, right_capacity)`. Start with a zero ID, null buffers and zero capacities. A return of `-EAGAIN` means no newer frame is available. On `-ENOSPC` the SDK fills `info` and leaves both buffers untouched. Allocate `info.eye_bytes` bytes per eye and retry. On success, pass `info.frame_id` as the next ID. Reset it after reconnecting or restarting the stream.
+3. For direct access within `CB_EVENT_RECTIFIED_STEREO`, use `cb_decode_rectified_stereo(event->payload, event->payload_size, &info, &left, &right)`. The two read-only views expire when the event handler returns. Copy pixels before handing them to another thread.
+4. Call `cb_set_rectified_stereo(camera, CB_RECTIFIED_OFF, id)` to unsubscribe this connection.
+
+Each `cb_rectified_stereo` describes one synchronized pair with per-eye dimensions and byte stride. RGB24 is interleaved R, G, B. The left exposure midpoint uses the IMU clock in nanoseconds. Each pair includes projection, intrinsics, baseline in metres and row-major 4×4 transforms from each rectified camera to the IMU. See [camera.c](examples/camera.c).
+
 ## On-board calibration tasks
 
 USB and LOCAL use the same `cb_calibration_*` APIs. Firmware must advertise
 `CB_CAP_CALIBRATION`; older firmware returns `-ENOTSUP`.
+
+Use `cb_calibration_start_camera()` in calibration mode to select the model and target independently. Zero-initialize `cb_camera_calibration_options` and set `struct_size`. Set `camera_model` to `CB_CALIBRATION_KB4` or `CB_CALIBRATION_TRIPLE_SPHERE`. For `CB_TARGET_CHARUCO` use DICT_7X7_1000, count all squares in `rows` and `cols` and set `size_metres` to the measured square edge. With odd column counts, set `charuco_layout` to `CB_CHARUCO_TOP_LEFT_BLACK` or `CB_CHARUCO_TOP_LEFT_MARKER` for both calibration and epipolar validation. Even column counts also support `CB_CHARUCO_AUTO`. For `CB_TARGET_APRILGRID` count tags and supply the black edge length and `tag_spacing`. KB4 or ChArUco requires `CB_CAP_KB4_CHARUCO`. The original START_CAMERA command keeps the Triple Sphere and AprilGrid defaults.
 
 `cb_calibration_command()` is asynchronous. A return value of 0 means queued.
 Wait for `CB_EVENT_CALIBRATION_STATUS` with the same `request_id` and inspect
@@ -221,6 +248,21 @@ time. Reports have `version=1` and `kind=current/joint/imu`. Joint reports
 use retained corners for all error statistics and plots. Historical YAML alone
 cannot reconstruct error curves. Missing detailed reports return an error; check
 `reports.current/joint/imu` in status for availability.
+
+## Bidirectional passthrough
+
+SDK 1.3 multiplexes an ordered byte stream over an existing USB or LOCAL connection. Image and IMU streams can share the same `cb_t`. The camera must advertise `CB_CAP_PASSTHROUGH`. Use these calls outside SDK event handlers after connecting.
+
+| Call | Behavior |
+| --- | --- |
+| `cb_passthrough_open(camera, timeout_ms)` | Returns 0 on success, `-EBUSY` for an existing stream, `-ENOTSUP` on older firmware and `-ECONNREFUSED` when the service is unavailable |
+| `cb_passthrough_write(camera, data, size, timeout_ms)` | Returns the number of bytes accepted by the on-camera socket, up to 4096. A write timeout returns `-ETIMEDOUT` and invalidates the stream because delivery is uncertain |
+| `cb_passthrough_read(camera, data, capacity, timeout_ms)` | Returns the number of bytes received, or 0 on timeout. Unread data remains available. Use a zero timeout to poll |
+| `cb_passthrough_close(camera)` | Wakes waiters and closes this stream. Returns 0 on success. Other streams remain active |
+
+Use positive timeouts in milliseconds for open and write. Errors are negative. One reader and one writer may run concurrently. Handle short transfers and message framing in the application. Reopen after a disconnect. Close and join all users of the stream before releasing the camera.
+
+Each open connects to a fixed Unix stream socket at `/run/cambold-passthrough/stream.sock`. SDK clients cannot select other local paths. The service defines its own protocol and authentication. This project uses the endpoint for SE02 authorization and leaves the user ACM port free.
 
 ## Multiple applications
 
@@ -296,7 +338,9 @@ This update removes the fixed `cb_stereo_status.modes` and `cb_device_config.fra
 
 ### On-device epipolar validation
 
-When `CB_CAP_EPIPOLAR_VALIDATION` is advertised, `cb_epipolar_command()` starts, pauses, resumes, clears, or stops validation. Stop depth inference, SLAM, and calibration first. Fill `cb_epipolar_options.struct_size`, tag rows/columns, and spacing for the same AprilGrid used by joint calibration. No calibration ENTER or physical target size is required.
+When `CB_CAP_EPIPOLAR_VALIDATION` is advertised, `cb_epipolar_command()` starts, pauses, resumes, clears, or stops validation. Stop depth inference, SLAM, and calibration first. Fill `cb_epipolar_options.struct_size`, tag rows/columns, and spacing for the same AprilGrid used by joint calibration. For ChArUco set `target_type = CB_TARGET_CHARUCO` and use square counts in `tag_rows` and `tag_cols`. Spacing is ignored. No calibration ENTER or physical target size is required.
+
+For plain chessboard validation check `CB_CAP_EPIPOLAR_CHESSBOARD`, zero-initialize `cb_epipolar_options`, set `struct_size` and select `CB_TARGET_CHESSBOARD`. Set `tag_rows` and `tag_cols` to the inner corner counts. A 7 by 10 square board requires 6 by 9 inner corners in each eye. Only complete frames are accumulated. AprilGrid and ChArUco support partial views with shared corner IDs.
 
 Send `CB_EPIPOLAR_STATUS` about every two seconds to renew the task. A transient 30Hz capture lease restores the original rate on stop and never writes EEPROM. It expires after 15 seconds without renewal. Command replies arrive as `CB_EVENT_CALIBRATION_STATUS` with `channel: "epipolar"` and the original request ID. The `epipolar` object in `cb_get_calibration_status()` provides state and errors.
 

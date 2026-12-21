@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "cb_internal.h"
 #include "cb_protocol.h"
+#include "cb_passthrough.hpp"
 
 #include "cb_disparity_assembler.hpp"
 #include "cb_slam.hpp"
@@ -184,6 +185,31 @@ class SdkImpl
             std::lock_guard<std::mutex> lock(control_tx_mutex_);
             control_tx_.clear();
         }
+    }
+
+    CbPassthrough passthrough;
+    bool on_control_thread() const { return std::this_thread::get_id() == control_thread_.get_id(); }
+
+    int get_rectified(uint64_t after, cb_rectified_stereo *info, uint8_t *left, size_t lc,
+                      uint8_t *right, size_t rc)
+    {
+        if (!info) return -EINVAL;
+        std::shared_ptr<std::vector<uint8_t>> frame;
+        {
+            std::lock_guard<std::mutex> lock(disparity_mutex_);
+            frame = latest_rectified_;
+        }
+        if (!frame || get64(frame->data() + 8) <= after) return -EAGAIN;
+        const uint8_t *l, *r;
+        const int result = cb_decode_rectified_stereo(frame->data(), frame->size(), info, &l, &r);
+        if (result) return result;
+        const size_t bytes = info->eye_bytes;
+        if (!left || !right || lc < bytes || rc < bytes) return -ENOSPC;
+        const auto a = reinterpret_cast<uintptr_t>(left), b = reinterpret_cast<uintptr_t>(right);
+        if ((a > b ? a - b : b - a) < bytes) return -EINVAL;
+        memcpy(left, l, bytes);
+        memcpy(right, r, bytes);
+        return 0;
     }
 
     int get_disparity(uint64_t after, cb_disparity *info, uint16_t *d, size_t dc, uint16_t *rgb,
@@ -629,16 +655,17 @@ class SdkImpl
 
     void disparity_main()
     {
-        uint64_t last = 0, calibration_last = 0;
+        uint64_t last = 0, calibration_last = 0, rectified_last = 0;
         while (!stopping_)
         {
-            std::shared_ptr<std::vector<uint8_t>> frame, calibration_frame;
+            std::shared_ptr<std::vector<uint8_t>> frame, calibration_frame, pair;
             {
                 std::unique_lock<std::mutex> lock(disparity_mutex_);
                 disparity_cv_.wait(lock,
                                    [&]
                                    {
                                        return stopping_ ||
+                                              (latest_rectified_ && rectified_last != rectified_revision_) ||
                                               (latest_disparity_ &&
                                                get64(latest_disparity_->data() + 8) != last) ||
                                               (latest_calibration_preview_ &&
@@ -647,6 +674,11 @@ class SdkImpl
                                    });
                 if (stopping_)
                     break;
+                if (latest_rectified_ && rectified_last != rectified_revision_)
+                {
+                    pair = latest_rectified_;
+                    rectified_last = rectified_revision_;
+                }
                 if (latest_disparity_ && get64(latest_disparity_->data() + 8) != last)
                 {
                     frame = latest_disparity_;
@@ -661,6 +693,8 @@ class SdkImpl
             }
             if (frame)
                 emit(CB_EVENT_DISPARITY, 0, 0, frame->data(), frame->size());
+            if (pair)
+                emit(CB_EVENT_RECTIFIED_STEREO, 0, 0, pair->data(), pair->size());
             if (calibration_frame)
                 emit(get32(calibration_frame->data()) == 2 ? CB_EVENT_EPIPOLAR_PREVIEW : CB_EVENT_CALIBRATION_PREVIEW,
                      0, 0, calibration_frame->data(),
@@ -718,6 +752,11 @@ class SdkImpl
     }
     void handle_control(uint16_t type, uint64_t request_id, const uint8_t *payload, size_t size)
     {
+        if (type == CB_PASSTHROUGH_DATA || type == CB_PASSTHROUGH_ACK || type == CB_PASSTHROUGH_CLOSE)
+        {
+            passthrough.reply(type, request_id, payload, size);
+            return;
+        }
         if (type == CB_CALIBRATION_STATUS)
         {
             std::string text(reinterpret_cast<const char *>(payload), size);
@@ -745,6 +784,26 @@ class SdkImpl
         {
             if (slam_)
                 slam_->link_status(payload, size);
+            return;
+        }
+        if (type == CB_RECTIFIED_STEREO_RESET)
+        {
+            rectified_assembler_.reset();
+            std::lock_guard<std::mutex> lock(disparity_mutex_);
+            latest_rectified_.reset();
+            return;
+        }
+        if (type == CB_RECTIFIED_STEREO_CHUNK)
+        {
+            if (auto frame = rectified_assembler_.accept(payload, size, true))
+            {
+                {
+                    std::lock_guard<std::mutex> lock(disparity_mutex_);
+                    latest_rectified_ = std::move(frame);
+                    ++rectified_revision_;
+                }
+                disparity_cv_.notify_one();
+            }
             return;
         }
         if (type == CB_DISPARITY_CHUNK)
@@ -902,6 +961,7 @@ class SdkImpl
             video_height_ = 0;
             default_fps_ = 0;
         }
+        passthrough.disconnected();
         capabilities_.store(0, std::memory_order_release);
         slam_supported_ = false;
         calibration_supported_ = false;
@@ -914,10 +974,12 @@ class SdkImpl
         }
         if (slam_)
             slam_->disconnected();
+        rectified_assembler_.reset();
         disparity_assembler_.reset();
         {
             std::lock_guard<std::mutex> lock(disparity_mutex_);
             latest_disparity_.reset();
+            latest_rectified_.reset();
             latest_calibration_preview_.reset();
         }
         if (connected_.exchange(false))
@@ -975,6 +1037,7 @@ class SdkImpl
     {
         std::vector<uint8_t> chunk(64 * 1024);
         unsigned int reconnect_ms = 250;
+        uint64_t wire_stream = 0;
         auto next_handshake = Clock::now();
         auto next_heartbeat = Clock::now();
         while (!stopping_.load())
@@ -1025,6 +1088,13 @@ class SdkImpl
                     const size_t written = control_->write(frame);
                     if (written != frame.size())
                         throw std::runtime_error("short control write");
+                    // A queued close may still be pending when cb_close stops
+                    // the queue. Track the stream the device actually saw.
+                    const auto type = get16(frame.data() + 6);
+                    if (type == CB_PASSTHROUGH_OPEN)
+                        wire_stream = get64(frame.data() + 16);
+                    else if (type == CB_PASSTHROUGH_CLOSE && wire_stream == get64(frame.data() + 16))
+                        wire_stream = 0;
                     did_work = true;
                 }
                 /* The libusb bulk read has a short timeout, so this remains a
@@ -1057,6 +1127,15 @@ class SdkImpl
                 control_.reset();
                 rx_.clear();
                 mark_control_disconnected();
+                wire_stream = 0;
+                {
+                    std::lock_guard<std::mutex> guard(control_tx_mutex_);
+                    control_tx_.erase(std::remove_if(control_tx_.begin(), control_tx_.end(),
+                        [](const std::vector<uint8_t> &f) {
+                            const auto type = get16(f.data() + 6);
+                            return type >= CB_PASSTHROUGH_OPEN && type <= CB_PASSTHROUGH_CLOSE;
+                        }), control_tx_.end());
+                }
                 std::unique_lock<std::mutex> lock(control_wait_mutex_);
                 control_cv_.wait_for(lock, std::chrono::milliseconds(reconnect_ms),
                                      [this] { return stopping_.load(); });
@@ -1069,10 +1148,17 @@ class SdkImpl
             {
                 try
                 {
+                    passthrough.disconnected();
+                    if (wire_stream)
+                        control_->write(make_frame(CB_PASSTHROUGH_CLOSE, nullptr, 0, wire_stream));
                     const uint8_t off = 0;
                     for (const auto type :
-                         {CB_IMU_STREAM_SET_REQ, CB_STEREO_ENABLE_REQ, CB_SLAM_LINK})
+                         {CB_IMU_STREAM_SET_REQ, CB_STEREO_ENABLE_REQ, CB_RECTIFIED_STEREO_REQ, CB_SLAM_LINK})
+                    {
+                        if (type == CB_RECTIFIED_STEREO_REQ && !(capabilities_.load() & CB_CAP_RECTIFIED_STEREO))
+                            continue;
                         control_->write(make_frame(type, &off, 1, next_request_id()));
+                    }
                 }
                 catch (...)
                 {
@@ -1275,7 +1361,9 @@ class SdkImpl
     std::atomic<uint64_t> request_id_{initial_request_id()};
     std::atomic<uint64_t> sequence_{1};
 
-    CbDisparityAssembler disparity_assembler_;
+    CbDisparityAssembler disparity_assembler_, rectified_assembler_;
+    std::shared_ptr<std::vector<uint8_t>> latest_rectified_;
+    uint64_t rectified_revision_ = 0;
     std::mutex disparity_mutex_;
     std::condition_variable disparity_cv_;
     std::shared_ptr<std::vector<uint8_t>> latest_disparity_;
@@ -1534,6 +1622,36 @@ extern "C" int cb_internal_copy_error(const cb_t *host, char *out, size_t capaci
     return object ? object->copy_error(out, capacity) : -EINVAL;
 }
 
+extern "C" int cb_passthrough_open(cb_t *host, uint32_t timeout)
+{
+    auto *p = impl(host);
+    if (!p) return -EINVAL;
+    return p->on_control_thread() ? -EDEADLK : p->passthrough.send(host, nullptr, 0, timeout, true);
+}
+extern "C" int cb_passthrough_write(cb_t *host, const uint8_t *data, size_t size, uint32_t timeout)
+{
+    auto *p = impl(host);
+    if (!p) return -EINVAL;
+    return p->on_control_thread() ? -EDEADLK : p->passthrough.send(host, data, size, timeout, false);
+}
+extern "C" int cb_passthrough_read(cb_t *host, uint8_t *data, size_t size, uint32_t timeout)
+{
+    auto *p = impl(host);
+    if (!p) return -EINVAL;
+    return p->on_control_thread() ? -EDEADLK : p->passthrough.read(host, data, size, timeout);
+}
+extern "C" int cb_passthrough_close(cb_t *host)
+{
+    auto *p = impl(host);
+    return p ? p->passthrough.close(host) : -EINVAL;
+}
+
+extern "C" int cb_get_rectified_stereo(cb_t *host, uint64_t after, cb_rectified_stereo *info,
+                                        uint8_t *left, size_t lc, uint8_t *right, size_t rc)
+{
+    auto *object = impl(host);
+    return object ? object->get_rectified(after, info, left, lc, right, rc) : -EINVAL;
+}
 extern "C" int cb_get_disparity(cb_t *host, uint64_t after, cb_disparity *info, uint16_t *d,
                                 size_t dc, uint16_t *rgb, size_t cc)
 {
@@ -1602,18 +1720,33 @@ int slam_json(cb_t *host, bool consume, char **out)
 } // namespace
 extern "C" int cb_slam_start(cb_t *h, const cb_slam_options *o)
 {
-    if (!o || !o->map_name || !*o->map_name || o->map_mode > 2)
+    return cb_slam_start_with_hfnet(h, o, 1);
+}
+extern "C" int cb_slam_start_with_hfnet(cb_t *h, const cb_slam_options *o, int use_hfnet)
+{
+    if (!o || !o->map_name || !*o->map_name || o->map_mode > 2 || (use_hfnet != 0 && use_hfnet != 1))
         return -EINVAL;
-    return slam_command(h,
+    int result = 0;
+    const int status = slam_command(h,
                         [&](CbSlam &s)
                         {
-                            s.client().command(
-                                "START", {{"map_name", o->map_name},
-                                          {"map_mode", o->map_mode == 0   ? "new"
-                                                       : o->map_mode == 1 ? "resume"
-                                                                          : "localization"},
-                                          {"dense_reconstruction", o->dense_reconstruction != 0}});
+                            if (!use_hfnet)
+                            {
+                                const auto capabilities = s.client().scene().snapshot().at("state").value("capabilities", svio::Json::array());
+                                if (std::find(capabilities.begin(), capabilities.end(), "start_fast_orb") == capabilities.end())
+                                {
+                                    result = -ENOTSUP;
+                                    return;
+                                }
+                            }
+                            svio::Json args = {{"map_name", o->map_name},
+                                               {"map_mode", o->map_mode == 0 ? "new" : o->map_mode == 1 ? "resume" : "localization"},
+                                               {"dense_reconstruction", o->dense_reconstruction != 0}};
+                            if (!use_hfnet)
+                                args["use_hfnet"] = false;
+                            s.client().command("START", std::move(args));
                         });
+    return status ? status : result;
 }
 extern "C" int cb_slam_stop(cb_t *h)
 {
@@ -1742,6 +1875,43 @@ extern "C" int cb_get_epipolar_preview(cb_t *host, uint64_t after, cb_calibratio
     return api_result([&] { return object ? object->epipolar_preview(after, info, json, json_size, jpeg, jpeg_size) : -EINVAL; });
 }
 
+static bool valid_target(uint32_t target, uint32_t rows, uint32_t cols, double spacing, uint32_t layout)
+{
+    const uint64_t count = uint64_t(rows) * cols;
+    if (target == CB_TARGET_CHARUCO)
+        return rows >= 3 && cols >= 3 && count <= 2000 && (rows - 1) * (cols - 1) >= 12 &&
+               layout <= CB_CHARUCO_TOP_LEFT_MARKER && (!(cols & 1) || layout != CB_CHARUCO_AUTO);
+    return target == CB_TARGET_APRILGRID && count >= 2 && count <= 587 &&
+           std::isfinite(spacing) && spacing >= 0 && spacing <= 2;
+}
+
+extern "C" int cb_calibration_start_camera(cb_t *host, const cb_camera_calibration_options *o, uint64_t id)
+{
+    return api_result([&] {
+        if (!o || o->struct_size < sizeof(*o) || o->camera_model > CB_CALIBRATION_KB4 ||
+            !valid_target(o->target_type, o->rows, o->cols, o->tag_spacing, o->charuco_layout) ||
+            !std::isfinite(o->size_metres) || o->size_metres <= 0 || o->size_metres > 2)
+            return -EINVAL;
+        const bool charuco = o->target_type == CB_TARGET_CHARUCO;
+        const bool kb = o->camera_model == CB_CALIBRATION_KB4;
+        if (charuco || kb) {
+            if (!cb_connected(host)) return -ENOTCONN;
+            cb_device_info device{}; device.struct_size = sizeof(device);
+            const int rc = cb_get_device_info(host, &device);
+            if (rc) return rc;
+            if (!(device.capabilities & CB_CAP_KB4_CHARUCO)) return -ENOTSUP;
+        }
+        nlohmann::json command = {{"action", "start_camera"}, {"rows", o->rows}, {"cols", o->cols},
+            {"camera_model", kb ? "kb4" : "triplesphere"}, {"target_type", charuco ? "charuco" : "aprilgrid"}};
+        command[charuco ? "square_size_m" : "tag_size_m"] = o->size_metres;
+        if (charuco) command["charuco_layout"] = o->charuco_layout;
+        else command["spacing"] = o->tag_spacing;
+        const auto body = command.dump();
+        return cb_internal_request(host, CB_CALIBRATION_COMMAND,
+            reinterpret_cast<const uint8_t *>(body.data()), body.size(), id);
+    });
+}
+
 extern "C" int cb_epipolar_command(cb_t *host, enum cb_epipolar_action action,
                                    const cb_epipolar_options *options, uint64_t id)
 {
@@ -1756,13 +1926,24 @@ extern "C" int cb_epipolar_command(cb_t *host, enum cb_epipolar_action action,
         if (action < CB_EPIPOLAR_STATUS || action > CB_EPIPOLAR_STOP) return -EINVAL;
         nlohmann::json command = {{"action", names[action]}};
         if (action == CB_EPIPOLAR_START) {
-            if (!options || options->struct_size < sizeof(cb_epipolar_options) ||
-                !options->tag_rows || !options->tag_cols ||
-                uint64_t(options->tag_rows) * options->tag_cols < 2 ||
-                uint64_t(options->tag_rows) * options->tag_cols > 587 ||
-                !std::isfinite(options->tag_spacing) || options->tag_spacing < 0) return -EINVAL;
+            if (!options || options->struct_size < offsetof(cb_epipolar_options, target_type)) return -EINVAL;
+            const uint32_t type = options->struct_size >= sizeof(*options)
+                ? options->target_type : uint32_t(CB_TARGET_APRILGRID);
+            const uint32_t layout = options->struct_size >= sizeof(*options)
+                ? options->charuco_layout : uint32_t(CB_CHARUCO_AUTO);
             command["rows"] = options->tag_rows; command["cols"] = options->tag_cols;
-            command["spacing"] = options->tag_spacing;
+            if (type == CB_TARGET_CHESSBOARD) {
+                if (options->tag_rows < 2 || options->tag_cols < 2 ||
+                    uint64_t(options->tag_rows) * options->tag_cols > INT32_MAX) return -EINVAL;
+                if (!(device.capabilities & CB_CAP_EPIPOLAR_CHESSBOARD)) return -ENOTSUP;
+                command["target_type"] = "chessboard";
+            } else {
+                if (!valid_target(type, options->tag_rows, options->tag_cols, options->tag_spacing, layout)) return -EINVAL;
+                if (type == CB_TARGET_CHARUCO && !(device.capabilities & CB_CAP_KB4_CHARUCO)) return -ENOTSUP;
+                command["target_type"] = type == CB_TARGET_CHARUCO ? "charuco" : "aprilgrid";
+                if (type == CB_TARGET_APRILGRID) command["spacing"] = options->tag_spacing;
+                else command["charuco_layout"] = layout;
+            }
         }
         const auto body = command.dump();
         return cb_internal_request(host, CB_CALIBRATION_COMMAND,
@@ -1773,33 +1954,20 @@ extern "C" int cb_epipolar_command(cb_t *host, enum cb_epipolar_action action,
 extern "C" int cb_calibration_command(cb_t *host, enum cb_calibration_action action,
                                       const cb_calibration_options *o, uint64_t id)
 {
-    return api_result(
-        [&]
-        {
-            static const char *names[] = {"status", "enter",  "start_imu", "start_camera",
-                                          "solve",  "cancel", "leave"};
-            if (action < CB_CALIBRATION_STATUS_QUERY || action > CB_CALIBRATION_LEAVE)
-                return -EINVAL;
-            std::ostringstream json;
-            json.imbue(std::locale::classic());
-            json << std::setprecision(12);
-            json << "{\"action\":\"" << names[action] << "\"";
-            if (action == CB_CALIBRATION_START_CAMERA)
-            {
-                if (!o || !o->tag_rows || !o->tag_cols || o->tag_rows > 587 || o->tag_cols > 587 ||
-                    o->tag_rows * o->tag_cols < 2 || o->tag_rows * o->tag_cols > 587 ||
-                    !std::isfinite(o->tag_size_metres) || o->tag_size_metres <= 0 ||
-                    o->tag_size_metres > 2 || !std::isfinite(o->tag_spacing) ||
-                    o->tag_spacing < 0 || o->tag_spacing > 2)
-                    return -EINVAL;
-                json << ",\"rows\":" << o->tag_rows << ",\"cols\":" << o->tag_cols
-                     << ",\"tag_size_m\":" << o->tag_size_metres
-                     << ",\"spacing\":" << o->tag_spacing;
-            }
-            json << '}';
-            const auto body = json.str();
-            return cb_internal_request(host, CB_CALIBRATION_COMMAND,
-                                       reinterpret_cast<const uint8_t *>(body.data()), body.size(),
-                                       id);
-        });
+    if (action == CB_CALIBRATION_START_CAMERA) {
+        if (!o) return -EINVAL;
+        const cb_camera_calibration_options options{sizeof(cb_camera_calibration_options),
+            CB_CALIBRATION_TRIPLE_SPHERE, CB_TARGET_APRILGRID, o->tag_rows, o->tag_cols,
+            o->tag_size_metres, o->tag_spacing, CB_CHARUCO_AUTO};
+        return cb_calibration_start_camera(host, &options, id);
+    }
+    return api_result([&] {
+        static const char *names[] = {"status", "enter", "start_imu", "start_camera",
+                                      "solve", "cancel", "leave"};
+        if (action < CB_CALIBRATION_STATUS_QUERY || action > CB_CALIBRATION_LEAVE)
+            return -EINVAL;
+        const auto body = nlohmann::json({{"action", names[action]}}).dump();
+        return cb_internal_request(host, CB_CALIBRATION_COMMAND,
+            reinterpret_cast<const uint8_t *>(body.data()), body.size(), id);
+    });
 }

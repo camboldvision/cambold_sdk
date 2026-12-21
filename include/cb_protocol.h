@@ -19,6 +19,12 @@ extern "C"
 #define CB_CAP_CALIBRATION (1u << 9)
 #define CB_CAP_EXTENSIBLE_STEREO_CONFIG (1u << 10)
 #define CB_CAP_EPIPOLAR_VALIDATION (1u << 11)
+#define CB_CAP_KB4_CHARUCO (1u << 12)
+#define CB_CAP_EPIPOLAR_CHESSBOARD (1u << 13)
+#define CB_CAP_RECTIFIED_STEREO (1u << 14)
+#define CB_CAP_PASSTHROUGH (1u << 15)
+#define CB_PASSTHROUGH_BLOCK 4096u
+#define CB_RECTIFIED_HEADER_BYTES 328u
 #define CB_STEREO_CONFIG_V2_MAGIC 0x43464732u
 
     enum cb_message_type
@@ -53,12 +59,22 @@ extern "C"
         CB_STEREO_STATUS_EVT = 0x0073,
         CB_DISPARITY_CHUNK = 0x0074,
         CB_STEREO_FILTER_SET_REQ = 0x0075,
+        CB_RECTIFIED_STEREO_REQ = 0x0076,
+        CB_RECTIFIED_STEREO_CHUNK = 0x0077,
+        CB_RECTIFIED_STEREO_RESET = 0x0078,
         CB_SLAM_PACKET = 0x0080,
         CB_SLAM_LINK = 0x0081,
         CB_SLAM_LINK_STATUS = 0x0082,
         CB_CALIBRATION_COMMAND = 0x0090,
         CB_CALIBRATION_STATUS = 0x0091,
-        CB_CALIBRATION_PREVIEW_CHUNK = 0x0092
+        CB_CALIBRATION_PREVIEW_CHUNK = 0x0092,
+        /* request_id is the stream token generated on OPEN. */
+        CB_PASSTHROUGH_OPEN = 0x00a0,
+        CB_PASSTHROUGH_WRITE = 0x00a1,
+        CB_PASSTHROUGH_READ = 0x00a2,
+        CB_PASSTHROUGH_CLOSE = 0x00a3,
+        CB_PASSTHROUGH_ACK = 0x00a4,
+        CB_PASSTHROUGH_DATA = 0x00a5
     };
 
     enum cb_result_code

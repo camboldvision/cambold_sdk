@@ -337,6 +337,18 @@ int cb_set_disparity_enabled(cb_t *host, int enabled, uint64_t id)
     const uint8_t b = enabled ? 1 : 0;
     return cb_internal_request(host, CB_STEREO_ENABLE_REQ, &b, 1, id);
 }
+int cb_set_rectified_stereo(cb_t *host, enum cb_rectified_format format, uint64_t id)
+{
+    if (!host || (format != CB_RECTIFIED_OFF && format != CB_RECTIFIED_GRAY8 &&
+                  format != CB_RECTIFIED_RGB24))
+        return -EINVAL;
+    const uint32_t caps = cb_internal_capabilities(host);
+    if (caps && !(caps & CB_CAP_RECTIFIED_STEREO))
+        return -ENOTSUP;
+    const uint8_t b = (uint8_t)format;
+    return cb_internal_request(host, CB_RECTIFIED_STEREO_REQ, &b, 1, id);
+}
+
 int cb_set_disparity_filter_enabled(cb_t *host, int enabled, uint64_t id)
 {
     const uint8_t b = enabled ? 1 : 0;
@@ -668,6 +680,54 @@ float cb_fp16_to_float(uint16_t half)
     memcpy(&value, &bits, sizeof(value));
     return value;
 }
+int cb_decode_rectified_stereo(const uint8_t *p, size_t n, cb_rectified_stereo *out,
+                               const uint8_t **left, const uint8_t **right)
+{
+    if (!p || !out || n < CB_RECTIFIED_HEADER_BYTES || n > 16u * 1024u * 1024u ||
+        read_u32_le(p) != 1 || read_u32_le(p + 68) != CB_RECTIFIED_HEADER_BYTES)
+        return -EINVAL;
+    cb_rectified_stereo f = {0};
+    f.generation = read_u32_le(p + 4);
+    f.frame_id = read_u64_le(p + 8);
+    f.timestamp_monotonic_ns = read_u64_le(p + 16);
+    f.format = read_u32_le(p + 24);
+    f.width = read_u32_le(p + 28);
+    f.height = read_u32_le(p + 32);
+    f.fx = read_float_le(p + 36);
+    f.cx = read_float_le(p + 40);
+    f.cy = read_float_le(p + 44);
+    f.baseline_m = read_float_le(p + 48);
+    f.projection = read_u32_le(p + 52);
+    f.fy = read_float_le(p + 56);
+    f.vertical_fov = read_float_le(p + 60);
+    f.eye_bytes = read_u32_le(p + 64);
+    if (!f.frame_id || !f.timestamp_monotonic_ns || !f.width || !f.height ||
+        f.width > 32768 || f.height > 32768 ||
+        (f.format != CB_RECTIFIED_GRAY8 && f.format != CB_RECTIFIED_RGB24) ||
+        (uint64_t)f.width * f.height * f.format != f.eye_bytes ||
+        CB_RECTIFIED_HEADER_BYTES + 2ull * f.eye_bytes != n ||
+        f.projection > 1 || !isfinite(f.vertical_fov) ||
+        !isfinite(f.fx) || !isfinite(f.fy) || !isfinite(f.cx) || !isfinite(f.cy) ||
+        !isfinite(f.baseline_m) || f.fx <= 0 || f.fy <= 0 || f.baseline_m <= 0)
+        return -EINVAL;
+    f.stride = f.width * f.format;
+    for (unsigned eye = 0; eye < 2; ++eye)
+    {
+        double *matrix = eye ? f.body_from_right : f.body_from_left;
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            uint64_t bits = read_u64_le(p + 72 + 128 * eye + 8 * i);
+            memcpy(matrix + i, &bits, 8);
+            if (!isfinite(matrix[i])) return -EINVAL;
+        }
+        if (matrix[12] || matrix[13] || matrix[14] || matrix[15] != 1.0) return -EINVAL;
+    }
+    *out = f;
+    if (left) *left = p + CB_RECTIFIED_HEADER_BYTES;
+    if (right) *right = p + CB_RECTIFIED_HEADER_BYTES + f.eye_bytes;
+    return 0;
+}
+
 int cb_decode_disparity(const uint8_t *p, size_t n, cb_disparity *out, const uint8_t **disparity,
                         const uint8_t **rgb)
 {

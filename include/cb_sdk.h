@@ -6,9 +6,9 @@
 #include <stdint.h>
 
 #define CB_SDK_VERSION_MAJOR 1
-#define CB_SDK_VERSION_MINOR 1
+#define CB_SDK_VERSION_MINOR 3
 #define CB_SDK_VERSION_PATCH 0
-#define CB_SDK_VERSION "1.1.0"
+#define CB_SDK_VERSION "1.3.0"
 
 /* One public C ABI for applications on a PC and on a CamBold camera.
    Select CB_SDK_BACKEND=USB or LOCAL at CMake configure time. No application
@@ -39,7 +39,8 @@ extern "C"
         CB_EVENT_DISPARITY = 15,
         CB_EVENT_CALIBRATION_STATUS = 16,
         CB_EVENT_CALIBRATION_PREVIEW = 17,
-        CB_EVENT_EPIPOLAR_PREVIEW = 18
+        CB_EVENT_EPIPOLAR_PREVIEW = 18,
+        CB_EVENT_RECTIFIED_STEREO = 19
     };
 
     typedef struct cb_event
@@ -71,6 +72,28 @@ extern "C"
         double tag_size_metres; /* Outer black tag edge, metres. */
         double tag_spacing;     /* Gap / tag edge. Tag36h11, black border 2. */
     } cb_calibration_options;
+    enum cb_calibration_model {
+        CB_CALIBRATION_TRIPLE_SPHERE = 0, CB_CALIBRATION_KB4 = 1
+    };
+    enum cb_calibration_target {
+        CB_TARGET_APRILGRID = 0, CB_TARGET_CHARUCO = 1,
+        CB_TARGET_CHESSBOARD = 2 /* Epipolar validation only. */
+    };
+    enum cb_charuco_layout {
+        CB_CHARUCO_AUTO = 0, CB_CHARUCO_TOP_LEFT_BLACK = 1, CB_CHARUCO_TOP_LEFT_MARKER = 2
+    };
+    typedef struct cb_camera_calibration_options {
+        uint32_t struct_size;
+        uint32_t camera_model, target_type;
+        uint32_t rows, cols; /* AprilGrid tags or ChArUco squares including the outer ring. */
+        double size_metres; /* Black tag edge or full square edge. */
+        double tag_spacing; /* AprilGrid only. */
+        uint32_t charuco_layout; /* cb_charuco_layout. Choose explicitly for odd columns. */
+    } cb_camera_calibration_options;
+    /* Same asynchronous START_CAMERA action. The legacy command defaults to
+       Triple Sphere + AprilGrid. KB4 or ChArUco requires CB_CAP_KB4_CHARUCO. */
+    int cb_calibration_start_camera(cb_t *, const cb_camera_calibration_options *, uint64_t request_id);
+
     typedef struct cb_calibration_preview
     {
         uint32_t width, height, camera_count;
@@ -101,8 +124,13 @@ extern "C"
         uint32_t tag_rows, tag_cols;
         double tag_spacing; /* Gap / black tag edge; Tag36h11, border 2. */
         uint32_t reserved[4];
+        uint32_t target_type; /* cb_calibration_target. Counts are AprilGrid tags,
+                                  ChArUco squares or Chessboard inner corners. */
+        uint32_t charuco_layout;
     } cb_epipolar_options;
-    /* Validates current board rectification using measured AprilGrid corners.
+    /* Validates current board rectification using measured board corners.
+       Chessboard requires CB_CAP_EPIPOLAR_CHESSBOARD and a full grid in both
+       eyes. AprilGrid and ChArUco use the intersection of observed IDs.
        No calibration ENTER is required. Stop depth/SLAM before START. A transient
        30 Hz capture lease restores the original rate on STOP/disconnect timeout;
        no EEPROM settings change. STATUS renews the 15-second client lease.
@@ -391,6 +419,40 @@ extern "C"
     int cb_get_disparity(cb_t *, uint64_t after_id, cb_disparity *, uint16_t *disparity,
                          size_t disparity_capacity, uint16_t *rgb565, size_t rgb565_capacity);
 
+    /* A synchronized pair from the current rectification grid. This stream
+       alone requests neither stereo inference nor UVC. Select a format after
+       connecting. Completion arrives as CB_EVENT_RESULT for the request ID.
+       Disable with CB_RECTIFIED_OFF. Requires CB_CAP_RECTIFIED_STEREO. */
+    enum cb_rectified_format
+    {
+        CB_RECTIFIED_OFF = 0,
+        CB_RECTIFIED_GRAY8 = 1,
+        CB_RECTIFIED_RGB24 = 3
+    };
+    typedef struct cb_rectified_stereo
+    {
+        uint64_t frame_id; /* Stereo stream ID, independent of the UVC sensor sequence. */
+        uint64_t timestamp_monotonic_ns; /* Left exposure midpoint, same clock as IMU. */
+        uint32_t generation, format, width, height, stride, eye_bytes;
+        uint32_t projection; /* 0 perspective, 1 cylindrical about X */
+        float fx, fy, cx, cy, baseline_m, vertical_fov; /* FOV in degrees, 0 for perspective. */
+        /* Row-major rigid transforms from each rectified camera to the IMU, metres. */
+        double body_from_left[16], body_from_right[16];
+    } cb_rectified_stereo;
+    int cb_set_rectified_stereo(cb_t *, enum cb_rectified_format format, uint64_t request_id);
+    /* Read the newest complete pair. after_id=0 accepts any frame. Reset it
+       on reconnect or stream restart. Wait for a successful CB_EVENT_RESULT
+       before reading after a format change. -EAGAIN: no newer pair. -ENOSPC: info
+       filled, neither image copied. Use separate buffers of eye_bytes bytes.
+       Pixels are packed row by row, RGB24 is interleaved R,G,B. */
+    int cb_get_rectified_stereo(cb_t *, uint64_t after_id, cb_rectified_stereo *info,
+                                uint8_t *left, size_t left_capacity,
+                                uint8_t *right, size_t right_capacity);
+    /* Optional zero-copy views of CB_EVENT_RECTIFIED_STEREO. They expire on
+       return from the event handler. Either plane pointer may be NULL. */
+    int cb_decode_rectified_stereo(const uint8_t *payload, size_t size, cb_rectified_stereo *info,
+                                   const uint8_t **left, const uint8_t **right);
+
     /* SLAM uses the same SDK bulk connection; the user's ACM remains free.
        Commands are asynchronous: inspect state.last_result in get_json/poll_json
        for board acceptance/completion and errors. The map name is fixed for
@@ -414,6 +476,10 @@ extern "C"
         int dense_reconstruction;
     } cb_slam_options;
     int cb_slam_start(cb_t *, const cb_slam_options *);
+    /* Startup only. 1 = HFNet (same as cb_slam_start), 0 = CPU FAST/LK
+       and ORB vocabulary. Use the same selection to reopen a map. Dense
+       stereo may still use the NPU. A legacy service returns -ENOTSUP for 0. */
+    int cb_slam_start_with_hfnet(cb_t *, const cb_slam_options *, int use_hfnet);
     int cb_slam_stop(cb_t *);
     /* Requires runtime_map_save. Save pending mapping work without stopping
        SLAM or changing the map mode. Observe map_saving, map_save_count and
@@ -562,6 +628,17 @@ extern "C"
     int cb_open_ex(const cb_open_options *options, cb_t **out_host);
     void cb_close(cb_t *host);
     int cb_connected(const cb_t *host);
+
+    /* One ordered byte stream per SDK connection, using the camera's local
+       passthrough service. Open after connecting, outside SDK callbacks.
+       A reader and a writer may run concurrently. Positive counts can be
+       short. Read returns 0 on timeout. Errors are negative errno values.
+       A write timeout invalidates the stream because delivery is unknown.
+       Close wakes waiters. Finish all calls before releasing the camera. */
+    int cb_passthrough_open(cb_t *host, uint32_t timeout_ms);
+    int cb_passthrough_read(cb_t *host, uint8_t *data, size_t capacity, uint32_t timeout_ms);
+    int cb_passthrough_write(cb_t *host, const uint8_t *data, size_t size, uint32_t timeout_ms);
+    int cb_passthrough_close(cb_t *host);
     /* Re-send the non-blocking HELLO/CAPS probe.  This is useful when the USB
        gadget or the board-side service became ready after the desktop app. */
     int cb_refresh_connection(cb_t *host);

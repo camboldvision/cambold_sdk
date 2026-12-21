@@ -118,6 +118,15 @@ int main(int argc, char **argv)
     const int imu = argc > 2 && atoi(argv[2]);
     const int video = argc > 3 && atoi(argv[3]);
     const int depth = argc > 4 && atoi(argv[4]);
+    const int format = argc > 5 ? atoi(argv[5]) : CB_RECTIFIED_OFF;
+    if (format != CB_RECTIFIED_OFF && format != CB_RECTIFIED_GRAY8 && format != CB_RECTIFIED_RGB24)
+    {
+        fprintf(stderr, "Rectified format must be 0 (off), 1 (GRAY8) or 3 (RGB24)\n");
+        return 1;
+    }
+    uint64_t last_pair_id = 0;
+    size_t eye_capacity = 0;
+    uint8_t *eyes = NULL;
     cb_config config = {0};
     cb_t *camera = NULL;
     config.callback = on_event;
@@ -146,6 +155,13 @@ int main(int argc, char **argv)
                 cb_set_imu_output(camera, 1, cb_next_request_id(camera));
             if (depth)
                 cb_set_disparity_enabled(camera, 1, cb_next_request_id(camera));
+            if (format)
+            {
+                int rc = cb_set_rectified_stereo(camera, (enum cb_rectified_format)format,
+                                                  cb_next_request_id(camera));
+                if (rc)
+                    fprintf(stderr, "Rectified stereo request failed (%d)\n", rc);
+            }
             if (video)
             {
                 cb_video_config options = {on_video, NULL};
@@ -160,8 +176,36 @@ int main(int argc, char **argv)
         {
             initialized = 0;
             last_depth_id = 0;
+            last_pair_id = 0;
             cb_video_close(stream);
             stream = NULL;
+        }
+        if (format && initialized)
+        {
+            cb_rectified_stereo pair;
+            int rc = cb_get_rectified_stereo(camera, last_pair_id, &pair, eyes, eye_capacity,
+                                             eyes ? eyes + eye_capacity : NULL, eye_capacity);
+            if (rc == -ENOSPC)
+            {
+                size_t needed = pair.eye_bytes;
+                if (!needed || needed > SIZE_MAX / 2)
+                    break;
+                uint8_t *next = (uint8_t *)realloc(eyes, 2 * needed);
+                if (!next)
+                    break;
+                eyes = next;
+                eye_capacity = needed;
+                rc = cb_get_rectified_stereo(camera, last_pair_id, &pair, eyes, eye_capacity,
+                                             eyes + eye_capacity, eye_capacity);
+            }
+            if (!rc)
+            {
+                last_pair_id = pair.frame_id;
+                printf("Rectified %s %ux%u id=%llu timestamp=%llu ns baseline=%.6f m\n",
+                       pair.format == CB_RECTIFIED_GRAY8 ? "GRAY8" : "RGB24", pair.width, pair.height,
+                       (unsigned long long)pair.frame_id, (unsigned long long)pair.timestamp_monotonic_ns,
+                       pair.baseline_m);
+            }
         }
         if (depth)
         {
@@ -208,6 +252,9 @@ int main(int argc, char **argv)
         nanosleep(&delay, NULL);
 #endif
     }
+    free(eyes);
+    if (format && cb_connected(camera))
+        cb_set_rectified_stereo(camera, CB_RECTIFIED_OFF, cb_next_request_id(camera));
     if (depth && cb_connected(camera))
     {
         const uint64_t request = cb_next_request_id(camera);

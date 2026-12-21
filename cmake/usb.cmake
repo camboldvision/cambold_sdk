@@ -41,6 +41,16 @@ configure_file(${LIBUSB_CONFIG}
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/cmake/libusb_version_describe.h
     ${CMAKE_CURRENT_BINARY_DIR}/libusb-config/version_describe.h COPYONLY)
 
+target_include_directories(cb_sdk PRIVATE "${LIBUSB_ROOT}/libusb")
+install(TARGETS cb_libusb EXPORT CamBoldSDKTargets ARCHIVE DESTINATION lib)
+install(FILES third_party/libusb/COPYING
+    DESTINATION share/cambold-sdk/licenses RENAME libusb-COPYING)
+if(WIN32)
+    # Windows captures video using Media Foundation. libuvc requires pthreads.
+    target_compile_definitions(cb_sdk PRIVATE NOMINMAX)
+    return()
+endif()
+
 # Native UVC capture belongs to the public host SDK.  The desktop executable
 # consumes its C callback and owns only preview/rosbag policy.
 set(LIBUVC_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libuvc)
@@ -73,10 +83,8 @@ target_link_libraries(cb_libuvc PRIVATE
     Threads::Threads)
 
 target_include_directories(cb_sdk PRIVATE
-    "${LIBUSB_ROOT}/libusb" "${LIBUVC_ROOT}/include"
+    "${LIBUVC_ROOT}/include"
     "${LIBUVC_CONFIG_DIR}/include")
-install(TARGETS cb_libusb cb_libuvc EXPORT CamBoldSDKTargets ARCHIVE DESTINATION lib)
-install(FILES third_party/libusb/COPYING
-    DESTINATION share/cambold-sdk/licenses RENAME libusb-COPYING)
+install(TARGETS cb_libuvc EXPORT CamBoldSDKTargets ARCHIVE DESTINATION lib)
 install(FILES third_party/libuvc/LICENSE.txt
     DESTINATION share/cambold-sdk/licenses RENAME libuvc-LICENSE)

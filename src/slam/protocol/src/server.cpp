@@ -316,7 +316,7 @@ void Server::receive(const Frame &f)
                                 {"capabilities",
                                  {"pose", "imu_calibrated", "map_keyframes", "keyframe_poses",
                                   "features_left", "image_rectified_left", "dense_map",
-                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode", "runtime_map_save"}}};
+                                  "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode", "runtime_map_save", "start_fast_orb"}}};
             }
             auto result = hello_reply_;
             result.update(status_locked());

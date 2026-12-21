@@ -46,7 +46,7 @@ class CbDisparityAssembler
         id_ = 0;
         generation_ = total_ = 0;
     }
-    std::shared_ptr<std::vector<uint8_t>> accept(const uint8_t *p, size_t n)
+    std::shared_ptr<std::vector<uint8_t>> accept(const uint8_t *p, size_t n, bool rectified = false)
     {
         if (!p || n <= 24)
         {
@@ -56,7 +56,7 @@ class CbDisparityAssembler
         const uint64_t id = u64(p);
         const uint32_t gen = u32(p + 8), total = u32(p + 12), offset = u32(p + 16);
         const size_t length = n - 24;
-        if (!id || total < 64 ||
+        if (!id || total < 64 || total > 16u * 1024u * 1024u ||
             offset > total ||
             length > total - offset || crc32(p + 24, length) != u32(p + 20))
         {
@@ -76,10 +76,10 @@ class CbDisparityAssembler
             return {};
         }
         bytes_.insert(bytes_.end(), p + 24, p + n);
-        if (bytes_.size() >= 64)
+        if (!rectified && bytes_.size() >= 64)
         {
             const auto version = u32(bytes_.data());
-            if (version < 2 || total_ > 16u * 1024u * 1024u)
+            if (version < 2)
             {
                 reset();
                 return {};
@@ -103,15 +103,17 @@ class CbDisparityAssembler
         }
         if (bytes_.size() != total_)
             return {};
-        if (u32(bytes_.data()) < 2 ||
-            u32(bytes_.data() + 52) != CB_DISPARITY_FP16 || u32(bytes_.data() + 4) != generation_ ||
+        if ((!rectified && u32(bytes_.data() + 52) != CB_DISPARITY_FP16) ||
+            u32(bytes_.data() + 4) != generation_ ||
             u64(bytes_.data() + 8) != id_)
         {
             reset();
             return {};
         }
         cb_disparity metadata{};
-        if (cb_decode_disparity(bytes_.data(), bytes_.size(), &metadata, nullptr, nullptr) != 0)
+        cb_rectified_stereo pair{};
+        if ((rectified ? cb_decode_rectified_stereo(bytes_.data(), bytes_.size(), &pair, nullptr, nullptr)
+                       : cb_decode_disparity(bytes_.data(), bytes_.size(), &metadata, nullptr, nullptr)) != 0)
         {
             reset();
             return {};

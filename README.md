@@ -3,7 +3,7 @@
 **简体中文** | [English](README.en.md)
 
 CamBold SDK 为电脑端和相机板端提供同一套 C API。应用包含 `cb_sdk.h`，链接
-`CamBold::SDK`，即可控制相机并获取 JPEG、IMU、同帧视差与颜色、SLAM 位姿和地图。
+`CamBold::SDK`，即可控制相机并获取 JPEG、校正双目、IMU、同帧视差与颜色、SLAM 位姿和地图。
 公开接口使用 `cb_*` 前缀，常量使用 `CB_*` 前缀。
 
 ## 目录
@@ -36,7 +36,7 @@ target_link_libraries(my_camera_app PRIVATE CamBold::SDK)
 
 `CB_SDK_BACKEND` 选择传输实现：
 
-| 配置 | 运行位置 | 控制、IMU、视差和 SLAM | 图像 |
+| 配置 | 运行位置 | 控制、IMU、校正双目、视差和 SLAM | 原始图像 |
 | --- | --- | --- | --- |
 | `USB` | Windows、Linux、macOS 电脑 | USB bulk | UVC 原始 MJPEG：Windows Media Foundation；Linux/macOS libuvc + libusb |
 | `LOCAL` | 相机内的 Linux 应用 | `/run/soc-camera/sdk.sock` | 采集服务共享内存中的同源 JPEG |
@@ -64,11 +64,12 @@ cmake -S cambold_sdk -B build/local -G Ninja -DCMAKE_TOOLCHAIN_FILE=/path/to/aar
 cmake --build build/local
 ```
 
-示例命令的参数依次为运行秒数、启用 IMU、启用视频、启用深度：
+示例参数依次为运行秒数、开启 IMU、开启原始视频、开启深度、校正双目格式（0 关闭，1 灰度，3 RGB）。最后一条命令采集校正双目灰度图和 IMU。
 
 ```sh
 cb_camera_example 10 1 1 0
 cb_camera_example 10 0 1 1
+cb_camera_example 10 1 0 0 1
 ```
 
 不传运行秒数时，按 Ctrl+C 退出。程序打印真实设备名、支持的帧率、数据尺寸、源
@@ -109,12 +110,25 @@ macOS 的驱动捕获作用于整个复合 USB 设备。捕获期间，MTP、系
 | 参数和能力 | `cb_request_device_config`、`cb_decode_device_config`、`cb_set_frame_rate` |
 | JPEG | `cb_video_open`、`cb_video_open_ex`、`cb_video_start/stop/close`、`cb_video_frame` 回调 |
 | IMU | `cb_set_imu_output`、`CB_EVENT_IMU_BATCH`、`cb_decode_imu_batch` |
+| 极线校正双目 | `cb_set_rectified_stereo`、`cb_get_rectified_stereo`、`cb_decode_rectified_stereo` |
 | 深度和颜色 | `cb_set_disparity_enabled`、`cb_get_disparity` |
 | 视差过滤 | `cb_set_disparity_filter_enabled`，通过 `CB_STEREO_FILTER_SUPPORTED/ENABLED` 查询支持情况与状态 |
 | 投影和三维坐标 | `cb_set_disparity_config_v2`、`cb_set_disparity_config_ex`、`cb_disparity_to_point` |
-| SLAM | `cb_slam_start/stop`、`cb_slam_set_processing`、`cb_slam_set_elevator`、`cb_slam_get_pose`、`cb_slam_poll_json` |
+| SLAM | `cb_slam_start/stop`、`cb_slam_start_with_hfnet`、`cb_slam_set_processing`、`cb_slam_set_elevator`、`cb_slam_get_pose`、`cb_slam_poll_json` |
 | 相机标定 | `cb_calibration_command`、`cb_get_calibration_status`、`cb_get_calibration_preview`、`cb_request_calibration_report` |
+| 字节流透传 | `cb_passthrough_open`、`cb_passthrough_read`、`cb_passthrough_write`、`cb_passthrough_close` |
 | 系统与终端 | `cb_request_metrics`、`cb_debug_open/read/write/close` |
+
+SLAM 连接就绪后，使用以下调用启动 CPU 特征模式。
+
+```c
+cb_slam_options options = {"office_orb", CB_SLAM_NEW, 0};
+int rc = cb_slam_start_with_hfnet(host, &options, 0);
+```
+
+末参为 0 时，SLAM 在 CPU 上运行 FAST、LK 光流和 ORB 词袋检索。稠密重建和独立的深度预览仍可能占用 NPU。末参为 1 与原接口 `cb_slam_start` 等效。只在启动时选择，续图和纯定位须与原地图一致。旧服务缺少 `start_fast_orb` 能力时，CPU 模式返回 `-ENOTSUP`。
+
+返回 0 表示已提交请求。通过 `cb_slam_poll_json` 查看 `state.feature_mode`（`hfnet` 或 `fast_orb`）、`state.feature_profile` 和最终状态。出错时读取 `state.error_code`、`state.last_error` 和 `state.last_result.message`。板端服务与采集服务均需更新以获得具体错误原因。
 
 图像、IMU、深度和位姿使用板端 `CLOCK_MONOTONIC` 纳秒时间戳。图像时间为曝光
 中点；深度及同帧 RGB 使用源图像时间，不使用推理完成或主机收到时间。视差为
@@ -143,10 +157,36 @@ SDK 也可通过 `cmake --install build/usb --prefix /path/to/sdk` 安装。使�
 设置 `CMAKE_PREFIX_PATH`，然后调用 `find_package(CamBoldSDK CONFIG REQUIRED)` 并链接
 `CamBold::SDK`。安装库对应构建时选择的平台与后端；跨平台分发请提供本目录源码。
 
+### 获取极线校正后的左右图像
+
+SDK 1.2 起，USB 和 LOCAL 均可订阅相机当前配置的校正双目图像。需要有效的相机标定及支持 `CB_CAP_RECTIFIED_STEREO` 的采集服务。单独订阅不会开启深度推理、板端 SLAM 或 UVC。切换双目几何配置前请先停止订阅。
+
+1. 连接后调用 `cb_set_rectified_stereo(camera, CB_RECTIFIED_GRAY8, id)`。彩色图用 `CB_RECTIFIED_RGB24`。旧固件返回 `-ENOTSUP`。请求入队后，检查同一请求号的 `CB_EVENT_RESULT`。
+2. 轮询时调用 `cb_get_rectified_stereo(camera, after_id, &info, left, left_capacity, right, right_capacity)`。首次将 `after_id` 和容量置零，左右缓冲区传空指针。`-EAGAIN` 表示暂无新帧。`-ENOSPC` 会填入 `info` 并保留两个缓冲区原内容。按 `info.eye_bytes` 为每眼分配空间后重试。成功后用 `info.frame_id` 作为下一次的 `after_id`，重连或重新订阅时清零。
+3. 也可以在 `CB_EVENT_RECTIFIED_STEREO` 中调用 `cb_decode_rectified_stereo(event->payload, event->payload_size, &info, &left, &right)` 直接读取两块只读像素。指针仅在事件处理期间有效，跨线程使用前请复制数据。
+4. 调用 `cb_set_rectified_stereo(camera, CB_RECTIFIED_OFF, id)` 关闭当前连接的订阅。
+
+`cb_rectified_stereo` 描述同一对图像。每眼尺寸为 `width × height`，每行 `stride` 字节，RGB24 按 R、G、B 交错存放。`timestamp_monotonic_ns` 是左目曝光中点，与 IMU 使用同一时钟。投影、内参、基线（米）和从各校正相机到 IMU 的行主序 4×4 变换随帧返回。示例见 [camera.c](examples/camera.c)。
+
 ## 板端标定任务
 
 USB 和 LOCAL 后端使用同一组 `cb_calibration_*` 接口，需要固件提供
 `CB_CAP_CALIBRATION` 能力。旧固件返回 `-ENOTSUP`。
+
+在标定模式下，旧接口的 `CB_CALIBRATION_START_CAMERA` 继续使用 Triple Sphere 和 AprilGrid。新接口 `cb_calibration_start_camera()` 在同一条启动命令中指定模型与标定板。两项可独立选择，启动后保持不变。KB4 或 ChArUco 需要设备上报 `CB_CAP_KB4_CHARUCO`。下例的 `square_metres` 为实际测量的方格边长，不含单位换算。
+
+```c
+cb_camera_calibration_options o = {0};
+o.struct_size = sizeof(o);
+o.camera_model = CB_CALIBRATION_KB4;
+o.target_type = CB_TARGET_CHARUCO;
+o.rows = 40;
+o.cols = 50;
+o.size_metres = square_metres;
+int rc = cb_calibration_start_camera(host, &o, request_id);
+```
+
+ChArUco 使用 `DICT_7X7_1000`，行列数为整板方格数，包含最外圈。奇数列时应显式设置 `charuco_layout`，左上角为纯黑格选 `CB_CHARUCO_TOP_LEFT_BLACK`，为带标记白格选 `CB_CHARUCO_TOP_LEFT_MARKER`。偶数列可用 `CB_CHARUCO_AUTO`。AprilGrid 使用 `CB_TARGET_APRILGRID`，尺寸为黑框边长，另填 `tag_spacing`。两种启动方式均用相同的状态事件和求解命令。
 
 `cb_calibration_command()` 是异步请求。返回 0 表示已排队，应用应等待
 `CB_EVENT_CALIBRATION_STATUS` 中相同 `request_id` 的 JSON 回复，并检查 `ok/error`。
@@ -189,6 +229,21 @@ YAML 中已有有效 IMU 噪声。`START_IMU` 需要连续静置至少 7200 秒�
 当前参数随请求读取 YAML；两种详细报告由对应阶段完成后分别持久化，包含当时的 YAML 快照。
 报告字段 `version=1`，`kind=current/joint/imu`。联合报告的误差统计和图表统一使用最终保留角点。历史 YAML 不含误差曲线，尚未生成详细报告时
 请求会返回明确错误。状态的 `reports.current/joint/imu` 可用于判断文件是否存在。
+
+## 双向透传
+
+SDK 1.3 在既有 USB 或 LOCAL 连接上提供一条独立的有序字节流。使用同一个 `cb_t` 即可同时采集图像和 IMU。无需串口号、额外的 USB 接口或网络连接。相机采集服务需支持 `CB_CAP_PASSTHROUGH`。连接成功后，在 SDK 事件回调以外的线程调用以下接口。
+
+| 调用 | 行为 |
+| --- | --- |
+| `cb_passthrough_open(camera, timeout_ms)` | 为当前连接建立透传流，成功返回 0。重复打开返回 `-EBUSY`，固件不支持返回 `-ENOTSUP`，板端服务不可用返回 `-ECONNREFUSED` |
+| `cb_passthrough_write(camera, data, size, timeout_ms)` | 返回板端套接字接收的字节数。可能短写，每次最多 4096 字节。超时返回 `-ETIMEDOUT` 并使流失效。此时交付状态未知，需重新建立会话 |
+| `cb_passthrough_read(camera, data, capacity, timeout_ms)` | 返回实际读到的字节数，读超时返回 0，未取完的数据留到下一次读。超时设为 0 可轮询 |
+| `cb_passthrough_close(camera)` | 关闭当前流并唤醒等待的读写线程。成功返回 0。可再次打开，其他数据流保持运行 |
+
+打开和写入使用正数毫秒超时。负值为错误码。同一时刻支持一个读者和一个写者，调用者负责处理短读、短写和消息边界。断线后需重新打开。释放相机前请先关闭透传并等待调用线程退出。
+
+采集服务将每条流转接到板端固定的 Unix 流套接字 `/run/cambold-passthrough/stream.sock`，应用无法通过 SDK 指定其他系统路径。板端服务定义传输内容、身份认证和权限。本项目将此端点用于 SE02 授权，ACM 保持可供用户使用。
 
 ## 多应用使用
 
@@ -254,7 +309,9 @@ CamBold contributors 所有。第三方代码保留各自的许可与版权声�
 
 ### 板端极线校验
 
-设备上报 `CB_CAP_EPIPOLAR_VALIDATION` 后，可通过 `cb_epipolar_command()` 启动、暂停、恢复、清空或停止极线校验。启动前停止深度推理、SLAM 和标定任务；填写 `cb_epipolar_options` 的 `struct_size`、标签行列数和间距比，使用与联合标定相同的 AprilGrid。无需进入标定模式或提供物理尺寸。
+设备上报 `CB_CAP_EPIPOLAR_VALIDATION` 后，可通过 `cb_epipolar_command()` 启动、暂停、恢复、清空或停止极线校验。启动前停止深度推理、SLAM 和标定任务；填写 `cb_epipolar_options` 的 `struct_size`、标签行列数和间距比，使用与联合标定相同的 AprilGrid。ChArUco 则设置 `target_type = CB_TARGET_CHARUCO`，`tag_rows` 和 `tag_cols` 填方格数，`charuco_layout` 与联合标定相同，忽略间距。无需进入标定模式或提供物理尺寸。
+
+设备上报 `CB_CAP_EPIPOLAR_CHESSBOARD` 时，极线校验还可用 `CB_TARGET_CHESSBOARD`。将 `cb_epipolar_options` 清零，填写 `struct_size` 和 `target_type`，用 `tag_rows`、`tag_cols` 指定内角点行数和列数。例如 7 行 × 10 列方格填写 6、9。任一侧未完整检测到 54 个内角点时，该帧不参与误差统计。AprilGrid 和 ChArUco 可局部入镜，使用两眼共有的角点编号。
 
 每隔约 2 秒发送 `CB_EPIPOLAR_STATUS` 续期。任务使用临时 30Hz 采集租约，停止后恢复原采集帧率，不写入 EEPROM；15 秒未续期时自动释放。命令回复通过 `CB_EVENT_CALIBRATION_STATUS` 返回，带有 `channel: "epipolar"` 和原请求编号。`cb_get_calibration_status()` 中的 `epipolar` 对象提供运行状态和错误。
 
