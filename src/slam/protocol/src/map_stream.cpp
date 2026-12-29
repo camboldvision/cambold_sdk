@@ -145,6 +145,9 @@ void Server::map_feedback(const Json &j)
 }
 std::optional<Frame> Server::next_map_frame()
 {
+    // Default pose subscribers must not duplicate the controller's map traffic.
+    if (controller_ && controller_->load() != this)
+        return {};
     const auto enabled = [&](unsigned id)
     {
         auto it = subscriptions_.find(id);

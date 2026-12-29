@@ -21,7 +21,7 @@ uint64_t le64(const uint8_t *p)
 } // namespace
 bool cb_parse_jpeg_metadata(const uint8_t *jpeg, size_t bytes, CbVideoSession::Frame *frame)
 {
-    if (!jpeg || bytes < 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8)
+    if (!frame || !jpeg || bytes < 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8)
         return false;
     for (size_t offset = 2; offset + 4 <= bytes;)
     {
@@ -46,6 +46,9 @@ bool cb_parse_jpeg_metadata(const uint8_t *jpeg, size_t bytes, CbVideoSession::F
         {
             const uint8_t *payload = jpeg + offset + 2;
             if ((payload[5] & 6U) && length < 42)
+                return false;
+            if ((frame->width && frame->width != le32(payload + 24)) ||
+                (frame->height && frame->height != le32(payload + 28)))
                 return false;
             frame->flags = payload[5] & 7U;
             frame->sequence = le64(payload + 8);

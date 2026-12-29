@@ -19,9 +19,9 @@ struct camera_client
     CameraIpcRings rings;
     std::array<uint64_t, 2> rgb_cursor{};
     uint64_t imu_cursor = 0;
-    uint64_t jpeg_cursor = 0;
+    uint64_t h264_cursor = 0;
     std::array<std::vector<uint8_t>, 2> rgb_buffers;
-    std::vector<uint8_t> jpeg_buffer;
+    std::vector<uint8_t> h264_buffer;
     std::vector<uint8_t> imu_buffer;
     CameraIpcRecord record{};
 };
@@ -42,7 +42,7 @@ extern "C" camera_client_t *camera_client_open(const char *socket_path, uint32_t
     for (auto &buffer : client->rgb_buffers)
         buffer.resize(client->rings.payload_capacity(CAMERA_BROKER_RING_LEFT_RGB));
     client->imu_buffer.resize(sizeof(camera_broker_imu_sample));
-    client->jpeg_buffer.resize(client->rings.payload_capacity(CAMERA_BROKER_RING_STEREO_JPEG));
+    client->h264_buffer.resize(client->rings.payload_capacity(CAMERA_BROKER_RING_STEREO_H264));
     return client;
 }
 
@@ -127,16 +127,18 @@ extern "C" int camera_client_read_next_imu(camera_client_t *client,
     return 0;
 }
 
-extern "C" int camera_client_read_latest_jpeg(camera_client_t *client,
+extern "C" int camera_client_read_latest_h264(camera_client_t *client,
                                               struct camera_client_frame *frame)
 {
     if (!client || !frame)
         return -EINVAL;
-    if (!client->rings.read_latest(CAMERA_BROKER_RING_STEREO_JPEG, &client->jpeg_cursor,
-                                   client->jpeg_buffer.data(), client->jpeg_buffer.size(),
+    if (!client->rings.read_latest(CAMERA_BROKER_RING_STEREO_H264, &client->h264_cursor,
+                                   client->h264_buffer.data(), client->h264_buffer.size(),
                                    &client->record))
         return -EAGAIN;
-    frame->data = client->jpeg_buffer.data();
+    if (client->record.format != CAMERA_BROKER_FORMAT_H264)
+        return -EPROTO;
+    frame->data = client->h264_buffer.data();
     frame->bytes = client->record.payload_size;
     frame->width = client->record.width;
     frame->height = client->record.height;
@@ -146,62 +148,6 @@ extern "C" int camera_client_read_latest_jpeg(camera_client_t *client,
     frame->timestamp_monotonic_ns = client->record.timestamp_monotonic_ns;
     frame->flags = client->record.flags;
     return 0;
-}
-
-extern "C" int camera_client_jpeg_get_timestamp(const uint8_t *jpeg, size_t bytes,
-                                                uint64_t *sequence,
-                                                uint64_t *timestamp_monotonic_ns, uint32_t *width,
-                                                uint32_t *height)
-{
-    if (!jpeg || bytes < 2 || jpeg[0] != 0xff || jpeg[1] != 0xd8)
-        return -EINVAL;
-    for (size_t offset = 2; offset + 4 <= bytes;)
-    {
-        if (jpeg[offset] != 0xff)
-            return -ENOENT;
-        while (offset < bytes && jpeg[offset] == 0xff)
-            ++offset;
-        if (offset >= bytes)
-            return -ENOENT;
-        const uint8_t marker = jpeg[offset++];
-        if (marker == 0xda || marker == 0xd9)
-            return -ENOENT;
-        if (marker == 0xd8 || (marker >= 0xd0 && marker <= 0xd7))
-            continue;
-        if (offset + 2 > bytes)
-            return -ENOENT;
-        const size_t length = (static_cast<size_t>(jpeg[offset]) << 8) | jpeg[offset + 1];
-        if (length < 2 || offset + length > bytes)
-            return -ENOENT;
-        if (marker == 0xe1 && length >= 34 && std::memcmp(jpeg + offset + 2, "SCAM", 4) == 0 &&
-            jpeg[offset + 6] == 1)
-        {
-            const uint8_t *payload = jpeg + offset + 2;
-            auto get_le32 = [](const uint8_t *p)
-            {
-                return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-                       (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
-            };
-            auto get_le64 = [](const uint8_t *p)
-            {
-                uint64_t value = 0;
-                for (unsigned int i = 0; i < 8; ++i)
-                    value |= static_cast<uint64_t>(p[i]) << (i * 8U);
-                return value;
-            };
-            if (sequence)
-                *sequence = get_le64(payload + 8);
-            if (timestamp_monotonic_ns)
-                *timestamp_monotonic_ns = get_le64(payload + 16);
-            if (width)
-                *width = get_le32(payload + 24);
-            if (height)
-                *height = get_le32(payload + 28);
-            return (payload[5] & 1U) != 0 ? 0 : -ENOENT;
-        }
-        offset += length;
-    }
-    return -ENOENT;
 }
 
 static int send_subscription(camera_client_t *client, uint16_t type, uint32_t mask)

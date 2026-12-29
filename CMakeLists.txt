@@ -1,6 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 cmake_minimum_required(VERSION 3.16)
-project(cambold_sdk VERSION 1.3.0 LANGUAGES C CXX)
+# The public header is also usable without a CMake-generated include tree.
+set(_cb_header "${CMAKE_CURRENT_SOURCE_DIR}/include/cb_sdk.h")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_cb_header}")
+foreach(_field MAJOR MINOR PATCH)
+    file(STRINGS "${_cb_header}" _line REGEX "^#define CB_SDK_VERSION_${_field} ")
+    if(NOT _line MATCHES "^#define CB_SDK_VERSION_${_field} +(0|[1-9][0-9]*)$")
+        message(FATAL_ERROR "Invalid CB_SDK_VERSION_${_field} in cb_sdk.h")
+    endif()
+    set(_cb_${_field} "${CMAKE_MATCH_1}")
+endforeach()
+project(cambold_sdk VERSION "${_cb_MAJOR}.${_cb_MINOR}.${_cb_PATCH}" LANGUAGES C CXX)
 
 if(TARGET cb_sdk)
     return()
@@ -21,7 +31,7 @@ option(CB_SDK_BUILD_EXAMPLES "Build the portable C SDK example" OFF)
 include(GNUInstallDirs)
 find_package(Threads REQUIRED)
 add_subdirectory(src/slam/protocol)
-add_library(cb_sdk STATIC src/cb_sdk.c src/cb_runtime.cpp src/cb_video.cpp src/cb_jpeg_metadata.cpp
+add_library(cb_sdk STATIC src/cb_sdk.c src/cb_runtime.cpp src/cb_video.cpp src/cb_h264_metadata.cpp
     src/slam/client/client.cpp
     src/slam/model/scene.cpp src/slam/model/map_scene.cpp)
 add_library(CamBold::SDK ALIAS cb_sdk)
@@ -35,7 +45,7 @@ target_include_directories(cb_sdk PUBLIC
 target_link_libraries(cb_sdk PRIVATE cambold_slam_protocol Threads::Threads)
 if(CB_SDK_BACKEND STREQUAL "USB")
     include(cmake/usb.cmake)
-    target_sources(cb_sdk PRIVATE src/cb_transport_usb.cpp src/cb_native_video.cpp)
+    target_sources(cb_sdk PRIVATE src/cb_transport_usb.cpp src/cb_native_video.cpp src/cb_legacy_mjpeg.cpp)
     target_link_libraries(cb_sdk PRIVATE cb_libusb)
     if(NOT WIN32)
         target_link_libraries(cb_sdk PRIVATE cb_libuvc)

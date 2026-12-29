@@ -46,11 +46,11 @@ bool CbVideoSession::start(std::string *error)
         return true;
     impl_->stop();
     impl_->client = camera_client_open(CAMERA_BROKER_SOCKET, CAMERA_BROKER_ROLE_SDK_CLIENT,
-                                       CAMERA_BROKER_STREAM_STEREO_JPEG);
+                                       CAMERA_BROKER_STREAM_STEREO_H264);
     if (!impl_->client)
     {
         if (error)
-            *error = "Cannot subscribe to the local camera JPEG stream";
+            *error = "Cannot subscribe to the local camera H.264 stream";
         return false;
     }
     impl_->stopping = false;
@@ -63,21 +63,22 @@ bool CbVideoSession::start(std::string *error)
                 if (camera_client_wait(impl_->client, 100) < 0)
                     break;
                 camera_client_frame input{};
-                const int result = camera_client_read_latest_jpeg(impl_->client, &input);
+                const int result = camera_client_read_latest_h264(impl_->client, &input);
                 if (result == -EAGAIN)
                     continue;
                 if (result)
                     break;
                 Frame frame;
-                frame.jpeg.assign(input.data, input.data + input.bytes);
+                frame.h264 = input.data;
+                frame.h264_size = input.bytes;
                 frame.sequence = input.sequence;
                 frame.timestamp_ns = input.timestamp_monotonic_ns;
                 frame.width = input.width;
                 frame.height = input.height;
                 frame.flags = frame.timestamp_ns ? 1 : 0;
-                cb_parse_jpeg_metadata(frame.jpeg.data(), frame.jpeg.size(), &frame);
+                if (!cb_parse_h264_metadata(frame.h264, frame.h264_size, &frame)) continue;
                 if (impl_->callback)
-                    impl_->callback(std::move(frame));
+                    impl_->callback(frame);
             }
             impl_->streaming = false;
         });

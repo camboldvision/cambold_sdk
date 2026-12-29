@@ -40,7 +40,7 @@ extern "C"
     {
         CAMERA_BROKER_STREAM_LEFT = 1u << 0,
         CAMERA_BROKER_STREAM_RIGHT = 1u << 1,
-        CAMERA_BROKER_STREAM_STEREO_JPEG = 1u << 2,
+        CAMERA_BROKER_STREAM_STEREO_H264 = 1u << 2,
         CAMERA_BROKER_STREAM_IMU = 1u << 3,
         CAMERA_BROKER_STREAM_STEREO_NV12 = 1u << 4,
         CAMERA_BROKER_STREAM_LEFT_RGB = 1u << 5,
@@ -54,7 +54,7 @@ extern "C"
     enum camera_broker_frame_format
     {
         CAMERA_BROKER_FORMAT_NV12 = 1,
-        CAMERA_BROKER_FORMAT_MJPEG = 2,
+        CAMERA_BROKER_FORMAT_H264 = 5,
         CAMERA_BROKER_FORMAT_RGB24 = 3,
         CAMERA_BROKER_FORMAT_IMU = 4,
     };
@@ -63,7 +63,7 @@ extern "C"
     {
         CAMERA_BROKER_RING_LEFT_RGB = 0,
         CAMERA_BROKER_RING_RIGHT_RGB = 1,
-        CAMERA_BROKER_RING_STEREO_JPEG = 2,
+        CAMERA_BROKER_RING_STEREO_H264 = 2,
         CAMERA_BROKER_RING_IMU = 3,
         CAMERA_BROKER_RING_COUNT = 4,
     };

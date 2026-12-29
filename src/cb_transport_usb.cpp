@@ -930,10 +930,8 @@ size_t CbTransport::write(const std::vector<uint8_t> &data)
 
 size_t CbTransport::read(uint8_t *data, size_t capacity, int timeout_ms)
 {
-    /* WinUSB and libusb both interpret a zero timeout differently from a
-     * useful short poll.  One millisecond still gives the caller a genuinely
-     * non-blocking-feeling read while avoiding an immediate AbortPipe for
-     * every empty poll. */
+    // A synchronous libusb timeout of zero would wait forever. WinUSB
+    // keeps an overlapped read pending, so it can poll the event directly.
     const unsigned int transfer_timeout = static_cast<unsigned int>(std::max(timeout_ms, 1));
 #ifdef _WIN32
     if (winusb_handle_)
@@ -961,7 +959,7 @@ size_t CbTransport::read(uint8_t *data, size_t capacity, int timeout_ms)
                 }
             }
             if (read.pending) {
-                const DWORD wait = WaitForSingleObject(read.operation.hEvent, transfer_timeout);
+                const DWORD wait = WaitForSingleObject(read.operation.hEvent, timeout_ms == 0 ? 0 : transfer_timeout);
                 // Keep the request, buffer and event alive across polls.
                 if (wait == WAIT_TIMEOUT) return 0;
                 DWORD count = 0;

@@ -11,6 +11,8 @@ namespace
 {
 svio::Json pose_json(const svio::Pose &p, std::uint64_t time)
 {
+    if (!time)
+        return nullptr;
     return {{"run_id", svio::id_string(p.context.run)},
             {"epoch", p.context.epoch},
             {"timestamp_ns", svio::id_string(time)},
@@ -92,7 +94,6 @@ void Scene::boundary(std::uint64_t run, std::uint32_t epoch)
     epoch_ = epoch;
     last_pose_time_ = 0;
     unknown_epoch_ = false;
-    pose_ = nullptr;
     reset_map();
     dense_parts_ = {};
     dense_ = nullptr;
@@ -199,9 +200,30 @@ void Scene::refresh_overlay(unsigned camera)
     }
     images_[std::to_string(camera)] = image;
 }
-void Scene::accept(const svio::Frame &frame)
+void Scene::set_pose_observer(PoseObserver observer)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
+    pose_observer_ = std::move(observer);
+    // Only the SLAM worker dispatches poses. Wait for the previous invocation,
+    // never for a new one or for ourselves when unregistering inside a callback.
+    if (pose_thread_ != std::thread::id{} && pose_thread_ != std::this_thread::get_id())
+    {
+        const auto completed = pose_completions_;
+        pose_finished_.wait(lock, [&] { return pose_completions_ != completed; });
+    }
+}
+bool Scene::latest_pose(svio::Pose &pose, std::uint64_t &timestamp) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (!last_pose_time_ || state_.value("connection", std::string()) != "READY")
+        return false;
+    pose = pose_;
+    timestamp = last_pose_time_;
+    return true;
+}
+void Scene::accept(const svio::Frame &frame)
+{
+    std::unique_lock<std::mutex> lock(mutex_);
     try
     {
         if (frame.flags == svio::json_flag)
@@ -224,7 +246,6 @@ void Scene::accept(const svio::Frame &frame)
                     images_ = svio::Json::object();
                     imu_ = svio::Json::array();
                     descriptors_ = svio::Json::object();
-                    pose_ = nullptr;
                     last_pose_time_ = 0;
                     unknown_epoch_ = false;
                     for (auto &features : features_)
@@ -283,11 +304,29 @@ void Scene::accept(const svio::Frame &frame)
                 frame.timestamp_ns <= last_pose_time_)
                 return;
             last_pose_time_ = frame.timestamp_ns;
-            pose_ = pose_json(p, frame.timestamp_ns);
+            pose_ = p;
             const auto received = svio::monotonic_ns();
             pose_receipts_.push_back(received);
             while (pose_receipts_.size() > 1 && received - pose_receipts_.front() > 2000000000ull)
                 pose_receipts_.pop_front();
+            if (pose_observer_)
+            {
+                auto observer = pose_observer_;
+                pose_thread_ = std::this_thread::get_id();
+                lock.unlock();
+                try
+                {
+                    observer(p, frame.timestamp_ns);
+                }
+                catch (...)
+                {
+                    // An application exception must not unwind the receive loop.
+                }
+                lock.lock();
+                pose_thread_ = {};
+                ++pose_completions_;
+                pose_finished_.notify_all();
+            }
             return;
         }
         if (frame.type == svio::ImuData)
@@ -489,7 +528,7 @@ svio::Json Scene::snapshot() const
     std::lock_guard<std::mutex> lock(mutex_);
     return {{"state", state_},
             {"descriptors", descriptors_},
-            {"pose", pose_},
+            {"pose", pose_json(pose_, last_pose_time_)},
             {"map_catalog", map_catalog_}};
 }
 svio::Json Scene::poll()
@@ -510,10 +549,14 @@ svio::Json Scene::poll()
             ? double(image_receipts_.size() - 1) * 1e9 /
                   double(image_receipts_.back() - image_receipts_.front())
             : 0.0;
-    auto result = svio::Json{{"state", state_},   {"descriptors", descriptors_},
-                             {"pose", pose_},     {"generation", svio::id_string(generation_)},
-                             {"images", images_}, {"logs", logs_},
-                             {"imu", imu_},       {"map_catalog", map_catalog_}};
+    auto result = svio::Json{{"state", state_},
+                             {"descriptors", descriptors_},
+                             {"pose", pose_json(pose_, last_pose_time_)},
+                             {"generation", svio::id_string(generation_)},
+                             {"images", images_},
+                             {"logs", logs_},
+                             {"imu", imu_},
+                             {"map_catalog", map_catalog_}};
     if (map_reset_pending_ || !map_changes_.empty())
     {
         svio::Json changes = svio::Json::array();
@@ -555,7 +598,6 @@ void Scene::reset()
     keyframe_parts_ = {};
     keyframes_ = nullptr;
     images_ = svio::Json::object();
-    pose_ = nullptr;
     last_pose_time_ = 0;
     ++generation_;
     unknown_epoch_ = false;

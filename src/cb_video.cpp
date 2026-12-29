@@ -39,13 +39,15 @@ static int video_open_impl(cb_video_frame_callback callback, void *user,
         uvc->callback = callback;
         uvc->user = user;
         uvc->session = std::make_unique<CbVideoSession>(
-            [uvc](CbVideoSession::Frame &&source)
+            [uvc](const CbVideoSession::Frame &source)
             {
                 if (!uvc->callback)
                     return;
                 cb_video_frame frame{};
-                frame.jpeg = source.jpeg.data();
-                frame.jpeg_size = source.jpeg.size();
+                frame.h264 = source.h264;
+                frame.h264_size = source.h264_size;
+                frame.jpeg = source.jpeg;
+                frame.jpeg_size = source.jpeg_size;
                 frame.sequence = source.sequence;
                 frame.timestamp_monotonic_ns = source.timestamp_ns;
                 frame.width = source.width;
@@ -82,6 +84,7 @@ int cb_video_open_ex(const cb_video_open_options *options, cb_video_t **out_uvc)
     if (!options || !out_uvc || options->struct_size < min_size)
         return -EINVAL;
     CbVideoSession::Options session_options;
+    session_options.allow_mjpeg = (options->flags & CB_VIDEO_ALLOW_MJPEG) != 0;
     if (options->device_id && options->device_id[0] != '\0')
     {
         session_options.device_id = options->device_id;

@@ -42,7 +42,8 @@ namespace
 using Clock = std::chrono::steady_clock;
 
 constexpr size_t kControlQueueLimit = 128;
-constexpr size_t kDebugTxLimit = 64 * 1024;
+constexpr size_t kDebugTxLimit = 1024 * 1024;
+constexpr size_t kDebugBurst = 512 * 1024;
 constexpr size_t kDebugRxLimit = 256 * 1024;
 
 template <class F> int api_result(F &&operation)
@@ -244,9 +245,9 @@ class SdkImpl
     {
         return connected_.load() ? 1 : 0;
     }
-    CbSlam *slam()
+    CbSlam *slam(bool start = true)
     {
-        if (slam_)
+        if (start && slam_)
             std::call_once(slam_start_, [this] { slam_->start(); });
         return slam_.get();
     }
@@ -314,6 +315,7 @@ class SdkImpl
             std::lock_guard<std::mutex> lock(debug_tx_mutex_);
             debug_tx_.clear();
             debug_tx_bytes_ = 0;
+            debug_link_lost_ = false;
         }
         std::lock_guard<std::mutex> lock(state_mutex_);
         debug_port_.clear();
@@ -328,9 +330,16 @@ class SdkImpl
         if (!debug_requested_.load())
             return -ENODEV;
         std::lock_guard<std::mutex> lock(debug_tx_mutex_);
+        if (debug_stopping_.load() || debug_link_lost_)
+            return -ENODEV;
         if (size > kDebugTxLimit - std::min(kDebugTxLimit, debug_tx_bytes_))
             return -EAGAIN;
-        debug_tx_.insert(debug_tx_.end(), data, data + size);
+        // Queue complete writes. Copying and popping each byte separately kept the
+        // USB worker from feeding the endpoint during binary transfers.
+        if (!debug_tx_.empty() && debug_tx_.back().size() + size <= 64 * 1024)
+            debug_tx_.back().insert(debug_tx_.back().end(), data, data + size);
+        else
+            debug_tx_.emplace_back(data, data + size);
         debug_tx_bytes_ += size;
         debug_cv_.notify_all();
         return 0;
@@ -482,6 +491,8 @@ class SdkImpl
             copy_string(device_serial_, full.serial, sizeof(full.serial));
             copy_string(device_name_, full.product_name, sizeof(full.product_name));
             copy_string(board_name_, full.board_name, sizeof(full.board_name));
+            if (caller_size >= offsetof(cb_device_info, ota_version) + sizeof(full.ota_version))
+                copy_string(ota_version_, full.ota_version, sizeof(full.ota_version));
         }
         std::memcpy(out_info, &full, full.struct_size);
         return 0;
@@ -497,6 +508,12 @@ class SdkImpl
         std::memcpy(out, calibration_status_.c_str(), calibration_status_.size() + 1);
         return 0;
     }
+    nlohmann::json calibration_capabilities()
+    {
+        std::lock_guard<std::mutex> lock(calibration_mutex_);
+        return nlohmann::json::parse(calibration_status_);
+    }
+
     int calibration_preview(uint64_t after, cb_calibration_preview *info, uint8_t *jpeg,
                             size_t *capacity)
     {
@@ -750,6 +767,7 @@ class SdkImpl
             calibration_bytes_.clear();
         }
     }
+
     void handle_control(uint16_t type, uint64_t request_id, const uint8_t *payload, size_t size)
     {
         if (type == CB_PASSTHROUGH_DATA || type == CB_PASSTHROUGH_ACK || type == CB_PASSTHROUGH_CLOSE)
@@ -857,12 +875,25 @@ class SdkImpl
                     video_height_ = get32(payload + 16);
                     default_fps_ = get32(payload + 20);
                 }
+                ota_version_.clear();
                 if (size > 24)
                 {
                     size_t len = 0;
                     while (24 + len < size && payload[24 + len] != 0)
                         ++len;
                     board_name_.assign(reinterpret_cast<const char *>(payload + 24), len);
+                    const size_t offset = 24 + len + 1;
+                    if ((caps & CB_CAP_OTA_VERSION) && offset < size)
+                    {
+                        const auto *first = payload + offset;
+                        const auto *last = std::find(first, payload + size, 0);
+                        if (last != payload + size && last - first <= 48 &&
+                            std::all_of(first, last, [](uint8_t c) {
+                                return (c < 128 && std::isalnum(c)) || c == '.' || c == '_' ||
+                                       c == '+' || c == '-';
+                            }))
+                            ota_version_.assign(reinterpret_cast<const char *>(first), last - first);
+                    }
                 }
             }
             if (!connected_.exchange(true))
@@ -954,6 +985,7 @@ class SdkImpl
             active_device_id_.clear();
             device_serial_.clear();
             board_name_.clear();
+            ota_version_.clear();
             protocol_major_ = 0;
             protocol_minor_ = 0;
             imu_odr_hz_ = 0;
@@ -1133,7 +1165,7 @@ class SdkImpl
                     control_tx_.erase(std::remove_if(control_tx_.begin(), control_tx_.end(),
                         [](const std::vector<uint8_t> &f) {
                             const auto type = get16(f.data() + 6);
-                            return type >= CB_PASSTHROUGH_OPEN && type <= CB_PASSTHROUGH_CLOSE;
+                            return (type >= CB_PASSTHROUGH_OPEN && type <= CB_PASSTHROUGH_CLOSE);
                         }), control_tx_.end());
                 }
                 std::unique_lock<std::mutex> lock(control_wait_mutex_);
@@ -1228,13 +1260,17 @@ class SdkImpl
                 {
                     if (!error.empty())
                         set_error(error);
-                    std::unique_lock<std::mutex> lock(debug_wait_mutex_);
+                    std::unique_lock<std::mutex> lock(debug_tx_mutex_);
                     debug_cv_.wait_for(lock, std::chrono::milliseconds(reconnect_ms),
                                        [this] { return debug_stopping_.load(); });
                     reconnect_ms = std::min(5000u, reconnect_ms * 2u);
                     continue;
                 }
                 debug_ = std::move(candidate);
+                {
+                    std::lock_guard<std::mutex> lock(debug_tx_mutex_);
+                    debug_link_lost_ = false;
+                }
                 {
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     debug_port_ = debug_->name();
@@ -1246,41 +1282,35 @@ class SdkImpl
                 (void)debug_->resize_terminal(uint16_t(dimensions), uint16_t(dimensions >> 16));
             try
             {
-                bool did_work = false;
-                for (;;)
+                // Poll IN regularly even while the producer keeps TX full.
+                size_t sent = 0;
+                while (sent < kDebugBurst && !debug_stopping_)
                 {
                     std::vector<uint8_t> bytes;
                     {
                         std::lock_guard<std::mutex> lock(debug_tx_mutex_);
                         if (debug_tx_.empty())
                             break;
-                        const size_t count = std::min<size_t>(4096, debug_tx_.size());
-                        bytes.reserve(count);
-                        for (size_t i = 0; i < count; ++i)
-                        {
-                            bytes.push_back(debug_tx_.front());
-                            debug_tx_.pop_front();
-                        }
+                        bytes.swap(debug_tx_.front());
+                        debug_tx_.pop_front();
                         debug_tx_bytes_ -= bytes.size();
                     }
                     const size_t written = debug_->write(bytes);
                     if (written != bytes.size())
                         throw std::runtime_error("short debug write");
-                    did_work = true;
+                    sent += written;
                 }
-                /* Debug input is interactive terminal traffic.  Do not let
-                 * the USB backend hold it for the control channel's 100 ms
-                 * timeout: a short poll keeps held keys responsive while the
-                 * worker remains independent of the WebView refresh rate. */
-                const size_t count = debug_->read(chunk.data(), chunk.size(), 1);
+                // Poll pending WinUSB reads without a timer tick between bursts.
+                // libusb uses a bounded 1 ms poll even when passed zero.
+                const size_t count = debug_->read(chunk.data(), chunk.size(), sent ? 0 : 1);
                 if (count != 0)
                     append_debug_rx(chunk.data(), count);
-                did_work = count != 0;
-                if (!did_work)
+                // Wait for the first reply immediately after sending a burst.
+                if (count == 0 && sent == 0)
                 {
-                    std::unique_lock<std::mutex> lock(debug_wait_mutex_);
+                    std::unique_lock<std::mutex> lock(debug_tx_mutex_);
                     debug_cv_.wait_for(lock, std::chrono::milliseconds(5),
-                                       [this] { return debug_stopping_.load(); });
+                                       [this] { return debug_stopping_.load() || !debug_tx_.empty(); });
                 }
             }
             catch (const std::exception &e)
@@ -1298,7 +1328,14 @@ class SdkImpl
                     std::lock_guard<std::mutex> lock(state_mutex_);
                     debug_port_.clear();
                 }
-                std::unique_lock<std::mutex> lock(debug_wait_mutex_);
+                // Never replay a partial binary stream into a new login session.
+                {
+                    std::lock_guard<std::mutex> lock(debug_tx_mutex_);
+                    debug_link_lost_ = true;
+                    debug_tx_.clear();
+                    debug_tx_bytes_ = 0;
+                }
+                std::unique_lock<std::mutex> lock(debug_tx_mutex_);
                 debug_cv_.wait_for(lock, std::chrono::milliseconds(reconnect_ms),
                                    [this] { return debug_stopping_.load(); });
                 reconnect_ms = std::min(5000u, reconnect_ms * 2u);
@@ -1336,6 +1373,7 @@ class SdkImpl
     std::string debug_port_;
     std::string device_name_;
     std::string board_name_;
+    std::string ota_version_;
     uint8_t protocol_major_ = 0;
     uint8_t protocol_minor_ = 0;
     uint32_t imu_odr_hz_ = 0;
@@ -1382,12 +1420,12 @@ class SdkImpl
     std::atomic<bool> debug_requested_{false};
     std::atomic<bool> debug_stopping_{true};
     std::mutex debug_tx_mutex_;
-    std::deque<uint8_t> debug_tx_;
+    std::deque<std::vector<uint8_t>> debug_tx_;
     size_t debug_tx_bytes_ = 0;
+    bool debug_link_lost_ = false;
     std::mutex debug_rx_mutex_;
     std::condition_variable debug_rx_cv_;
     std::deque<uint8_t> debug_rx_;
-    std::mutex debug_wait_mutex_;
     std::condition_variable debug_cv_;
 };
 
@@ -1661,14 +1699,14 @@ extern "C" int cb_get_disparity(cb_t *host, uint64_t after, cb_disparity *info, 
 
 namespace
 {
-template <class F> int slam_call(cb_t *host, F &&fn)
+template <class F> int slam_call(cb_t *host, F &&fn, bool start = true)
 {
     auto *p = impl(host);
     if (!p)
         return -EINVAL;
     try
     {
-        fn(*p->slam());
+        fn(*p->slam(start));
         return 0;
     }
     catch (const std::bad_alloc &)
@@ -1790,34 +1828,47 @@ extern "C" int cb_slam_imu_upload_blocked(cb_t *h)
     const int result = slam_call(h, [&](CbSlam &s) { blocked = int(s.imu_blocked()); });
     return result ? result : blocked;
 }
+static cb_slam_pose sdk_pose(const svio::Pose &p, uint64_t timestamp)
+{
+    cb_slam_pose value{};
+    value.run_id = p.context.run;
+    value.epoch = p.context.epoch;
+    value.timestamp_monotonic_ns = timestamp;
+    value.frame_id = p.camera_frame;
+    std::copy(p.position.begin(), p.position.end(), value.position);
+    std::copy(p.velocity.begin(), p.velocity.end(), value.velocity);
+    std::copy(p.quaternion.begin(), p.quaternion.end(), value.quaternion_xyzw);
+    return value;
+}
+extern "C" int cb_slam_set_pose_callback(cb_t *h, cb_slam_pose_callback callback, void *user)
+{
+    return slam_call(h, [=](CbSlam &s)
+    {
+        auto &scene = s.client().scene();
+        if (!callback)
+            return scene.set_pose_observer({});
+        scene.set_pose_observer([=](const svio::Pose &p, uint64_t timestamp)
+        {
+            const auto value = sdk_pose(p, timestamp);
+            callback(&value, user);
+        });
+    }, callback != nullptr);
+}
 extern "C" int cb_slam_get_pose(cb_t *h, cb_slam_pose *out)
 {
     if (!out)
         return -EINVAL;
     int result = -EAGAIN;
-    const int rc = slam_call(h,
-                             [&](CbSlam &s)
-                             {
-                                 const auto data = s.client().scene().snapshot();
-                                 const auto &p = data.at("pose");
-                                 if (p.is_null() ||
-                                     data.at("state").value("connection", std::string()) != "READY")
-                                     return;
-                                 cb_slam_pose value{};
-                                 value.run_id = svio::json_u64(p, "run_id");
-                                 value.timestamp_monotonic_ns = svio::json_u64(p, "timestamp_ns");
-                                 value.frame_id = svio::json_u64(p, "frame_id");
-                                 value.epoch = p.at("epoch").get<uint32_t>();
-                                 for (unsigned i = 0; i < 3; ++i)
-                                 {
-                                     value.position[i] = p.at("p").at(i).get<float>();
-                                     value.velocity[i] = p.at("v").at(i).get<float>();
-                                 }
-                                 for (unsigned i = 0; i < 4; ++i)
-                                     value.quaternion_xyzw[i] = p.at("q").at(i).get<float>();
-                                 *out = value;
-                                 result = 0;
-                             });
+    const int rc = slam_call(h, [&](CbSlam &s)
+    {
+        svio::Pose pose;
+        uint64_t timestamp;
+        if (s.client().scene().latest_pose(pose, timestamp))
+        {
+            *out = sdk_pose(pose, timestamp);
+            result = 0;
+        }
+    });
     return rc ? rc : result;
 }
 extern "C" int cb_slam_get_json(cb_t *h, char **out)
@@ -1875,37 +1926,106 @@ extern "C" int cb_get_epipolar_preview(cb_t *host, uint64_t after, cb_calibratio
     return api_result([&] { return object ? object->epipolar_preview(after, info, json, json_size, jpeg, jpeg_size) : -EINVAL; });
 }
 
-static bool valid_target(uint32_t target, uint32_t rows, uint32_t cols, double spacing, uint32_t layout)
+// The device owns the supported models and target limits. Fall back to
+// the original protocol only if the corresponding list was not advertised.
+static const nlohmann::json *find_choice(const nlohmann::json &list, const char *field,
+                                         const std::string &id)
 {
+    for (const auto &item : list)
+        if (item.value(field, "") == id) return &item;
+    return nullptr;
+}
+
+template<typename Options>
+static int configure_target(cb_t *host, const Options *o, uint32_t type, uint32_t rows,
+                            uint32_t cols, double spacing, uint32_t layout,
+                            nlohmann::json &command, const char *model = nullptr, double size = 0)
+{
+    const bool chess = type == CB_TARGET_CHESSBOARD;
+    const bool charuco = type == CB_TARGET_CHARUCO;
+    if ((!charuco && !chess && type != CB_TARGET_APRILGRID) || (chess && model) ||
+        !rows || !cols || rows > INT32_MAX || cols > INT32_MAX ||
+        (model && (!std::isfinite(size) || size <= 0))) return -EINVAL;
+    if (!cb_connected(host)) return -ENOTCONN;
+    auto *runtime = impl(host);
+    const auto caps = runtime->capabilities();
+    const auto status = runtime->calibration_capabilities();
+    const char *id = charuco ? "charuco" : chess ? "chessboard" : "aprilgrid";
+    const auto legacy = nlohmann::json::object();
+    const auto *target = &legacy;
+    if (status.contains("calibration_targets")) {
+        target = find_choice(status.at("calibration_targets"), "id", id);
+        if (!target || !target->value(model ? "calibration" : "epipolar", true)) return -ENOTSUP;
+    } else if ((chess && !(caps & CB_CAP_EPIPOLAR_CHESSBOARD)) ||
+               (charuco && !(caps & CB_CAP_KB4_CHARUCO))) return -ENOTSUP;
+
+    if (model) {
+        if (status.contains("camera_models")) {
+            if (!find_choice(status.at("camera_models"), "id", model)) return -ENOTSUP;
+        } else if (std::strcmp(model, "triplesphere") &&
+                   (std::strcmp(model, "kb4") || !(caps & CB_CAP_KB4_CHARUCO))) {
+            return status.contains("heartbeat_ns") ? -ENOTSUP : -EAGAIN;
+        }
+        if (size > target->value("max_size_m", 2.0)) return -EINVAL;
+        command["camera_model"] = model;
+        command[charuco ? "square_size_m" : "tag_size_m"] = size;
+    }
+    command["target_type"] = id;
+    command["rows"] = rows;
+    command["cols"] = cols;
     const uint64_t count = uint64_t(rows) * cols;
-    if (target == CB_TARGET_CHARUCO)
-        return rows >= 3 && cols >= 3 && count <= 2000 && (rows - 1) * (cols - 1) >= 12 &&
-               layout <= CB_CHARUCO_TOP_LEFT_MARKER && (!(cols & 1) || layout != CB_CHARUCO_AUTO);
-    return target == CB_TARGET_APRILGRID && count >= 2 && count <= 587 &&
-           std::isfinite(spacing) && spacing >= 0 && spacing <= 2;
+    if (chess) {
+        return std::min(rows, cols) >= target->value("min_dimension", 2u) &&
+               count <= INT32_MAX ? 0 : -EINVAL;
+    }
+    if (!charuco) {
+        if (count < target->value("min_markers", 2u) || count > target->value("max_markers", 587u) ||
+            !std::isfinite(spacing) || spacing < 0 || spacing > target->value("max_spacing", 2.0))
+            return -EINVAL;
+        command["spacing"] = spacing;
+        return 0;
+    }
+    if (std::min(rows, cols) < target->value("min_dimension", 3u) ||
+        uint64_t(rows - 1) * (cols - 1) < target->value("min_inner_corners", 12u) ||
+        ((cols & 1) && layout == CB_CHARUCO_AUTO)) return -EINVAL;
+    if (target->contains("layouts")) {
+        const auto &layouts = target->at("layouts");
+        if (std::none_of(layouts.begin(), layouts.end(),
+                         [layout](const auto &l) { return l.at("id") == layout; })) return -EINVAL;
+    } else if (layout > CB_CHARUCO_TOP_LEFT_MARKER) return -EINVAL;
+    command["charuco_layout"] = layout;
+    const uint64_t markers = (count + (layout == CB_CHARUCO_TOP_LEFT_BLACK ? 0 : 1)) / 2;
+    // Both option structures were extended at the end. Shorter callers
+    // continue to request the original dictionary without supplying a name.
+    if (o->struct_size < offsetof(Options, charuco_dictionary) + sizeof(o->charuco_dictionary) ||
+        !o->charuco_dictionary[0])
+        return markers <= 1000 ? 0 : -EINVAL;
+    const auto &name = o->charuco_dictionary;
+    if (!std::memchr(name, 0, sizeof(name))) return -EINVAL;
+    if (!status.contains("heartbeat_ns")) return -EAGAIN;
+    if (!status.contains("charuco_dictionaries")) return -ENOTSUP;
+    const auto *dictionary = find_choice(status.at("charuco_dictionaries"), "name", name);
+    if (!dictionary) return -ENOTSUP;
+    if (markers > dictionary->value("max_markers", 0u)) return -EINVAL;
+    command["dictionary"] = name;
+    return 0;
 }
 
 extern "C" int cb_calibration_start_camera(cb_t *host, const cb_camera_calibration_options *o, uint64_t id)
 {
     return api_result([&] {
-        if (!o || o->struct_size < sizeof(*o) || o->camera_model > CB_CALIBRATION_KB4 ||
-            !valid_target(o->target_type, o->rows, o->cols, o->tag_spacing, o->charuco_layout) ||
-            !std::isfinite(o->size_metres) || o->size_metres <= 0 || o->size_metres > 2)
+        if (!o || o->struct_size < offsetof(cb_camera_calibration_options, charuco_dictionary))
             return -EINVAL;
-        const bool charuco = o->target_type == CB_TARGET_CHARUCO;
-        const bool kb = o->camera_model == CB_CALIBRATION_KB4;
-        if (charuco || kb) {
-            if (!cb_connected(host)) return -ENOTCONN;
-            cb_device_info device{}; device.struct_size = sizeof(device);
-            const int rc = cb_get_device_info(host, &device);
-            if (rc) return rc;
-            if (!(device.capabilities & CB_CAP_KB4_CHARUCO)) return -ENOTSUP;
-        }
-        nlohmann::json command = {{"action", "start_camera"}, {"rows", o->rows}, {"cols", o->cols},
-            {"camera_model", kb ? "kb4" : "triplesphere"}, {"target_type", charuco ? "charuco" : "aprilgrid"}};
-        command[charuco ? "square_size_m" : "tag_size_m"] = o->size_metres;
-        if (charuco) command["charuco_layout"] = o->charuco_layout;
-        else command["spacing"] = o->tag_spacing;
+        const bool named = o->struct_size >= offsetof(cb_camera_calibration_options, camera_model_id)
+                           + sizeof(o->camera_model_id) && o->camera_model_id[0];
+        if (named && !std::memchr(o->camera_model_id, 0, sizeof(o->camera_model_id))) return -EINVAL;
+        if (!named && o->camera_model > CB_CALIBRATION_KB4) return -EINVAL;
+        const char *model = named ? o->camera_model_id :
+            (o->camera_model == CB_CALIBRATION_KB4 ? "kb4" : "triplesphere");
+        nlohmann::json command = {{"action", "start_camera"}};
+        const int rc = configure_target(host, o, o->target_type, o->rows, o->cols, o->tag_spacing,
+                                        o->charuco_layout, command, model, o->size_metres);
+        if (rc) return rc;
         const auto body = command.dump();
         return cb_internal_request(host, CB_CALIBRATION_COMMAND,
             reinterpret_cast<const uint8_t *>(body.data()), body.size(), id);
@@ -1927,23 +2047,12 @@ extern "C" int cb_epipolar_command(cb_t *host, enum cb_epipolar_action action,
         nlohmann::json command = {{"action", names[action]}};
         if (action == CB_EPIPOLAR_START) {
             if (!options || options->struct_size < offsetof(cb_epipolar_options, target_type)) return -EINVAL;
-            const uint32_t type = options->struct_size >= sizeof(*options)
-                ? options->target_type : uint32_t(CB_TARGET_APRILGRID);
-            const uint32_t layout = options->struct_size >= sizeof(*options)
-                ? options->charuco_layout : uint32_t(CB_CHARUCO_AUTO);
-            command["rows"] = options->tag_rows; command["cols"] = options->tag_cols;
-            if (type == CB_TARGET_CHESSBOARD) {
-                if (options->tag_rows < 2 || options->tag_cols < 2 ||
-                    uint64_t(options->tag_rows) * options->tag_cols > INT32_MAX) return -EINVAL;
-                if (!(device.capabilities & CB_CAP_EPIPOLAR_CHESSBOARD)) return -ENOTSUP;
-                command["target_type"] = "chessboard";
-            } else {
-                if (!valid_target(type, options->tag_rows, options->tag_cols, options->tag_spacing, layout)) return -EINVAL;
-                if (type == CB_TARGET_CHARUCO && !(device.capabilities & CB_CAP_KB4_CHARUCO)) return -ENOTSUP;
-                command["target_type"] = type == CB_TARGET_CHARUCO ? "charuco" : "aprilgrid";
-                if (type == CB_TARGET_APRILGRID) command["spacing"] = options->tag_spacing;
-                else command["charuco_layout"] = layout;
-            }
+            const bool has_target = options->struct_size >= offsetof(cb_epipolar_options, charuco_dictionary);
+            const uint32_t type = has_target ? options->target_type : uint32_t(CB_TARGET_APRILGRID);
+            const uint32_t layout = has_target ? options->charuco_layout : uint32_t(CB_CHARUCO_AUTO);
+            const int rc = configure_target(host, options, type, options->tag_rows, options->tag_cols,
+                                            options->tag_spacing, layout, command);
+            if (rc) return rc;
         }
         const auto body = command.dump();
         return cb_internal_request(host, CB_CALIBRATION_COMMAND,
@@ -1958,7 +2067,7 @@ extern "C" int cb_calibration_command(cb_t *host, enum cb_calibration_action act
         if (!o) return -EINVAL;
         const cb_camera_calibration_options options{sizeof(cb_camera_calibration_options),
             CB_CALIBRATION_TRIPLE_SPHERE, CB_TARGET_APRILGRID, o->tag_rows, o->tag_cols,
-            o->tag_size_metres, o->tag_spacing, CB_CHARUCO_AUTO};
+            o->tag_size_metres, o->tag_spacing, CB_CHARUCO_AUTO, {}, {}};
         return cb_calibration_start_camera(host, &options, id);
     }
     return api_result([&] {

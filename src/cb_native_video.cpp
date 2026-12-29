@@ -17,6 +17,7 @@
 #include <sstream>
 #include <thread>
 #include <utility>
+#include <vector>
 #ifdef __APPLE__
 #include "cb_macos_usb_capture.hpp"
 #include <chrono>
@@ -231,6 +232,11 @@ struct MfSampleMailbox
     std::mutex mutex;
     std::condition_variable ready;
     bool stopped = false, completed = false;
+    const bool trace = [] {
+        const auto *mode = std::getenv("CB_VIDEO_DIAGNOSTICS");
+        return mode && std::strcmp(mode, "all") == 0;
+    }();
+    LARGE_INTEGER received{};
     HRESULT status = S_OK;
     DWORD flags = 0;
     IMFSample *sample = nullptr;
@@ -261,11 +267,14 @@ class MfReaderCallback final : public IMFSourceReaderCallback
     }
     HRESULT STDMETHODCALLTYPE OnReadSample(HRESULT status, DWORD, DWORD flags, LONGLONG, IMFSample *sample) override
     {
+        LARGE_INTEGER received{};
+        if (mailbox_->trace) QueryPerformanceCounter(&received);
         std::lock_guard<std::mutex> lock(mailbox_->mutex);
         if (mailbox_->stopped) return S_OK;
         if (mailbox_->sample) mailbox_->sample->Release();
         mailbox_->sample = sample;
         if (sample) sample->AddRef();
+        mailbox_->received = received;
         mailbox_->status = status;
         mailbox_->flags = flags;
         mailbox_->completed = true;
@@ -302,11 +311,12 @@ std::string video_mode_text(IMFMediaType *type)
            " @" + std::to_string(numerator) + "/" + std::to_string(denominator);
 }
 
-bool is_native_mjpeg(IMFMediaType *type, UINT32 *out_width = nullptr, UINT32 *out_height = nullptr)
+bool is_native_mode(IMFMediaType *type, bool mjpeg, UINT32 *out_width, UINT32 *out_height)
 {
     GUID subtype{};
     UINT32 width = 0, height = 0;
-    if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) || subtype != MFVideoFormat_MJPG ||
+    if (FAILED(type->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+        subtype != (mjpeg ? MFVideoFormat_MJPG : MFVideoFormat_H264) ||
         FAILED(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &width, &height)) || !width || !height)
         return false;
     if (out_width)
@@ -316,12 +326,12 @@ bool is_native_mjpeg(IMFMediaType *type, UINT32 *out_width = nullptr, UINT32 *ou
     return true;
 }
 
-HRESULT check_current_mjpeg(IMFSourceReader *reader, uint32_t *out_width, uint32_t *out_height)
+HRESULT check_current_mode(IMFSourceReader *reader, bool mjpeg, uint32_t *out_width, uint32_t *out_height)
 {
     IMFMediaType *current = nullptr;
     HRESULT result = reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current);
     UINT32 width = 0, height = 0;
-    if (SUCCEEDED(result) && !is_native_mjpeg(current, &width, &height))
+    if (SUCCEEDED(result) && !is_native_mode(current, mjpeg, &width, &height))
         result = MF_E_INVALIDMEDIATYPE;
     if (SUCCEEDED(result))
     {
@@ -335,7 +345,7 @@ HRESULT check_current_mjpeg(IMFSourceReader *reader, uint32_t *out_width, uint32
     return result;
 }
 
-HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint32_t preferred_height,
+HRESULT configure_mode(IMFSourceReader *reader, bool mjpeg, uint32_t preferred_width, uint32_t preferred_height,
                         uint32_t *out_width, uint32_t *out_height, std::string *error)
 {
     std::vector<NativeVideoMode> modes;
@@ -355,7 +365,7 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint3
             advertised += video_mode_text(type);
         }
         UINT32 width = 0, height = 0;
-        if (is_native_mjpeg(type, &width, &height))
+        if (is_native_mode(type, mjpeg, &width, &height))
         {
             UINT32 numerator = 0, denominator = 0;
             MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &numerator, &denominator);
@@ -368,7 +378,7 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint3
     {
         if (error)
         {
-            *error = "UVC did not advertise any native MJPEG mode; available: " +
+            *error = std::string("UVC did not advertise ") + (mjpeg ? "MJPEG" : "H264") + "; available: " +
                      (advertised.empty() ? "none" : advertised);
             if (enumeration_result != MF_E_NO_MORE_TYPES)
                 *error += "; enumeration failed: " + hresult_text(enumeration_result);
@@ -417,14 +427,14 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint3
                 MF_SOURCE_READER_FIRST_VIDEO_STREAM, mode.type, &flags);
         }
         result = SUCCEEDED(native_result)
-                     ? check_current_mjpeg(reader, out_width, out_height)
+                     ? check_current_mode(reader, mjpeg, out_width, out_height)
                      : native_result;
         if (FAILED(result))
         {
             result =
                 reader->SetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, mode.type);
             if (SUCCEEDED(result))
-                result = check_current_mjpeg(reader, out_width, out_height);
+                result = check_current_mode(reader, mjpeg, out_width, out_height);
         }
         if (SUCCEEDED(result))
             break;
@@ -445,7 +455,7 @@ HRESULT configure_mjpeg(IMFSourceReader *reader, uint32_t preferred_width, uint3
         native_reader->Release();
     if (FAILED(result) && error)
     {
-        *error = "UVC MJPEG mode negotiation failed: " + hresult_text(result) +
+        *error = "UVC video negotiation failed: " + hresult_text(result) +
                  "; modes tried: " + attempts;
         if (enumeration_result != MF_E_NO_MORE_TYPES)
             *error += "; enumeration failed: " + hresult_text(enumeration_result);
@@ -465,6 +475,20 @@ struct CbVideoSession::Impl
 
     FrameCallback callback;
     Options options;
+    bool mjpeg = false;
+
+    bool parse_frame(const uint8_t *data, size_t size, Frame &out)
+    {
+        if (mjpeg)
+        {
+            out.jpeg = data;
+            out.jpeg_size = size;
+            return cb_parse_jpeg_metadata(data, size, &out);
+        }
+        out.h264 = data;
+        out.h264_size = size;
+        return cb_parse_h264_metadata(data, size, &out);
+    }
     uint32_t negotiated_width = kDefaultPreferredWidth;
     uint32_t negotiated_height = kDefaultPreferredHeight;
 #ifndef _WIN32
@@ -521,16 +545,15 @@ struct CbVideoSession::Impl
     {
         auto *self = static_cast<Impl *>(user);
         if (!self || !frame || !frame->data || frame->data_bytes == 0 ||
-            frame->frame_format != UVC_FRAME_FORMAT_MJPEG)
+            frame->frame_format != (self->mjpeg ? UVC_FRAME_FORMAT_MJPEG : UVC_FRAME_FORMAT_H264))
             return;
 
         CbVideoSession::Frame output;
         const auto *data = static_cast<const uint8_t *>(frame->data);
-        output.jpeg.assign(data, data + frame->data_bytes);
         output.sequence = frame->sequence;
         output.width = frame->width;
         output.height = frame->height;
-        const bool metadata = cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
+        const bool metadata = self->parse_frame(data, frame->data_bytes, output);
 #ifdef __APPLE__
         if (!metadata || !(output.flags & 1U) || !output.timestamp_ns ||
             !output.width || !output.height)
@@ -545,22 +568,25 @@ struct CbVideoSession::Impl
             self->first_condition.notify_all();
         }
 #else
-        (void)metadata;
+        if (!metadata) return;
 #endif
         if (self->callback)
-            self->callback(std::move(output));
+            self->callback(output);
     }
 #else
     void capture_loop()
     {
         CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        while (!stop_requested.load(std::memory_order_acquire))
+        const auto request_sample = [this]() {
+            return reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+                                      nullptr, nullptr, nullptr, nullptr);
+        };
+        HRESULT result = stop_requested.load() ? E_ABORT : request_sample();
+        while (SUCCEEDED(result) && !stop_requested.load(std::memory_order_acquire))
         {
             DWORD flags = 0;
+            LARGE_INTEGER received{};
             IMFSample *sample = nullptr;
-            HRESULT result = reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
-                                                nullptr, nullptr, nullptr, nullptr);
-            if (FAILED(result)) break;
             {
                 std::unique_lock<std::mutex> lock(mailbox->mutex);
                 mailbox->ready.wait(lock, [this] { return mailbox->stopped || mailbox->completed; });
@@ -569,12 +595,22 @@ struct CbVideoSession::Impl
                 mailbox->sample = nullptr;
                 result = mailbox->status;
                 flags = mailbox->flags;
+                received = mailbox->received;
                 mailbox->completed = false;
             }
+            // Keep one read outstanding while dispatching this sample. Never
+            // overwrite a completed sample or skip a callback for recorders.
+            if (SUCCEEDED(result) && !(flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))
+                && !stop_requested.load())
+                result = request_sample();
             if (sample)
             {
                 IMFMediaBuffer *buffer = nullptr;
-                if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer)))
+                DWORD count = 0;
+                const HRESULT acquired = SUCCEEDED(sample->GetBufferCount(&count)) && count == 1
+                    ? sample->GetBufferByIndex(0, &buffer)
+                    : sample->ConvertToContiguousBuffer(&buffer);
+                if (SUCCEEDED(acquired))
                 {
                     BYTE *data = nullptr;
                     DWORD max_length = 0;
@@ -583,11 +619,17 @@ struct CbVideoSession::Impl
                     {
                         if (data && current_length > 0 && !stop_requested.load()) {
                             CbVideoSession::Frame output;
-                            output.jpeg.assign(data, data + current_length);
                             output.width = negotiated_width;
                             output.height = negotiated_height;
-                            cb_parse_jpeg_metadata(output.jpeg.data(), output.jpeg.size(), &output);
-                            if (callback) callback(std::move(output));
+                            const bool valid = parse_frame(data, current_length, output);
+                            LARGE_INTEGER dispatch{};
+                            if (mailbox->trace) QueryPerformanceCounter(&dispatch);
+                            if (valid && callback) callback(output);
+                            if (mailbox->trace)
+                                std::fprintf(stderr, "CB_RX trigger=%llu mid_ns=%llu bytes=%zu mf_qpc=%lld sdk_qpc=%lld\n",
+                                    static_cast<unsigned long long>(output.sequence),
+                                    static_cast<unsigned long long>(output.timestamp_ns), size_t(current_length),
+                                    received.QuadPart, dispatch.QuadPart);
                         }
                         buffer->Unlock();
                     }
@@ -595,7 +637,7 @@ struct CbVideoSession::Impl
                 }
                 sample->Release();
             }
-            if (FAILED(result) || (flags & MF_SOURCE_READERF_ENDOFSTREAM))
+            if (flags & (MF_SOURCE_READERF_ENDOFSTREAM | MF_SOURCE_READERF_ERROR))
                 break;
         }
         streaming = false;
@@ -751,7 +793,7 @@ struct CbVideoSession::Impl
         selected->Release();
         IMFAttributes *reader_attributes = nullptr;
         if (SUCCEEDED(result))
-            result = MFCreateAttributes(&reader_attributes, 1);
+            result = MFCreateAttributes(&reader_attributes, 3);
         if (SUCCEEDED(result))
             result = reader_attributes->SetUINT32(MF_READWRITE_DISABLE_CONVERTERS, TRUE);
         mailbox = std::make_shared<MfSampleMailbox>();
@@ -760,7 +802,19 @@ struct CbVideoSession::Impl
             result = reader_attributes->SetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, reader_callback);
         reader_callback->Release();
         if (SUCCEEDED(result))
+        {
+            // MF_LOW_LATENCY from mfapi.h, also usable with SDK headers
+            // targeting Windows 7 that omit the Windows 8 declaration.
+            static constexpr GUID low_latency_key{0x9c27891a, 0xed7a, 0x40e1,
+                {0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee}};
+            const bool low_latency = SUCCEEDED(reader_attributes->SetUINT32(low_latency_key, TRUE));
             result = MFCreateSourceReaderFromMediaSource(source, reader_attributes, &reader);
+            if (FAILED(result) && low_latency)
+            {
+                reader_attributes->DeleteItem(low_latency_key);
+                result = MFCreateSourceReaderFromMediaSource(source, reader_attributes, &reader);
+            }
+        }
         if (reader_attributes)
             reader_attributes->Release();
         if (source)
@@ -782,8 +836,16 @@ struct CbVideoSession::Impl
             return false;
         }
 
-        result = configure_mjpeg(reader, options.preferred_width, options.preferred_height,
+        mjpeg = false;
+        result = configure_mode(reader, false, options.preferred_width, options.preferred_height,
                                  &negotiated_width, &negotiated_height, error);
+        if (FAILED(result) && options.allow_mjpeg)
+        {
+            mjpeg = true;
+            if (error) error->clear();
+            result = configure_mode(reader, true, options.preferred_width, options.preferred_height,
+                                    &negotiated_width, &negotiated_height, error);
+        }
         if (SUCCEEDED(result))
         {
             result = reader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
@@ -943,17 +1005,21 @@ struct CbVideoSession::Impl
         {
             uint32_t width;
             uint32_t height;
+            bool jpeg = false;
         };
         std::vector<UvcMode> uvc_modes;
         for (const uvc_format_desc_t *fmt = uvc_get_format_descs(handle); fmt != nullptr;
              fmt = fmt->next)
         {
-            if (fmt->bDescriptorSubtype != UVC_VS_FORMAT_MJPEG)
+            const bool jpeg = fmt->bDescriptorSubtype == UVC_VS_FORMAT_MJPEG;
+            if (!(jpeg && options.allow_mjpeg) &&
+                (fmt->bDescriptorSubtype != UVC_VS_FORMAT_FRAME_BASED ||
+                 std::memcmp(fmt->guidFormat, "H264", 4) != 0))
                 continue;
             for (const uvc_frame_desc_t *frm = fmt->frame_descs; frm != nullptr; frm = frm->next)
             {
                 if (frm->wWidth > 0 && frm->wHeight > 0)
-                    uvc_modes.push_back({frm->wWidth, frm->wHeight});
+                    uvc_modes.push_back({frm->wWidth, frm->wHeight, jpeg});
             }
         }
         if (uvc_modes.empty())
@@ -971,6 +1037,7 @@ struct CbVideoSession::Impl
         std::stable_sort(uvc_modes.begin(), uvc_modes.end(),
                          [&](const UvcMode &a, const UvcMode &b)
                          {
+                             if (a.jpeg != b.jpeg) return !a.jpeg;
                              const int pa = mode_priority(a);
                              const int pb = mode_priority(b);
                              if (pa != pb)
@@ -981,7 +1048,9 @@ struct CbVideoSession::Impl
         result = UVC_ERROR_INVALID_MODE;
         for (const auto &m : uvc_modes)
         {
-            result = uvc_get_stream_ctrl_format_size(handle, &stream_ctrl, UVC_FRAME_FORMAT_MJPEG,
+            mjpeg = m.jpeg;
+            result = uvc_get_stream_ctrl_format_size(handle, &stream_ctrl,
+                                                     mjpeg ? UVC_FRAME_FORMAT_MJPEG : UVC_FRAME_FORMAT_H264,
                                                      static_cast<int>(m.width),
                                                      static_cast<int>(m.height), 0);
             if (result >= 0)
@@ -994,7 +1063,8 @@ struct CbVideoSession::Impl
         if (result < 0)
         {
             if (error)
-                *error = std::string("UVC MJPEG mode unavailable: ") + uvc_error_text(result);
+                *error = std::string(options.allow_mjpeg ? "UVC H264/MJPEG mode unavailable: "
+                                                        : "UVC H264 mode unavailable: ") + uvc_error_text(result);
             close_uvc_locked();
             return false;
         }
@@ -1022,9 +1092,9 @@ struct CbVideoSession::Impl
             received = first_condition.wait_for(first_lock, std::chrono::seconds(3),
                                                 [this] { return first_received; });
             if (!received && error)
-                *error = invalid_metadata
-                             ? "UVC JPEG arrived without valid CamBold camera timestamp metadata (SCAM APP1)"
-                             : "No raw UVC MJPEG frame received from libusb within 3 seconds";
+                *error = std::string("UVC ") + (mjpeg ? "MJPEG" : "H.264") +
+                         (invalid_metadata ? " arrived without valid CamBold camera timestamp metadata"
+                                           : " received no frame from libusb within 3 seconds");
         }
         if (!received)
         {

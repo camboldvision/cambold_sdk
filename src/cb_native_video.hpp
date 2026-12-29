@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
-#include <vector>
+#include <cstddef>
 
 class CbVideoSession
 {
@@ -16,11 +16,16 @@ class CbVideoSession
         uint32_t preferred_height = 0;
         uint16_t vendor_id = 0;
         uint16_t product_id = 0;
+        bool allow_mjpeg = false;
     };
 
     struct Frame
     {
-        std::vector<uint8_t> jpeg;
+        // The capture backend owns this buffer until the synchronous callback returns.
+        const uint8_t *h264 = nullptr;
+        size_t h264_size = 0;
+        const uint8_t *jpeg = nullptr;
+        size_t jpeg_size = 0;
         uint64_t sequence = 0;
         uint64_t timestamp_ns = 0;
         uint32_t width = 0;
@@ -29,7 +34,7 @@ class CbVideoSession
         uint32_t exposure_us[2] = {0, 0};
     };
 
-    using FrameCallback = std::function<void(Frame &&)>;
+    using FrameCallback = std::function<void(const Frame &)>;
 
     explicit CbVideoSession(FrameCallback callback);
     CbVideoSession(FrameCallback callback, const Options &options);
@@ -47,4 +52,5 @@ class CbVideoSession
     Impl *impl_ = nullptr;
 };
 
+bool cb_parse_h264_metadata(const uint8_t *, size_t, CbVideoSession::Frame *);
 bool cb_parse_jpeg_metadata(const uint8_t *, size_t, CbVideoSession::Frame *);

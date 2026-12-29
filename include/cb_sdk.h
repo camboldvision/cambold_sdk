@@ -6,9 +6,13 @@
 #include <stdint.h>
 
 #define CB_SDK_VERSION_MAJOR 1
-#define CB_SDK_VERSION_MINOR 3
+#define CB_SDK_VERSION_MINOR 0
 #define CB_SDK_VERSION_PATCH 0
-#define CB_SDK_VERSION "1.3.0"
+#define CB_SDK_STRINGIFY_IMPL(x) #x
+#define CB_SDK_STRINGIFY(x) CB_SDK_STRINGIFY_IMPL(x)
+#define CB_SDK_VERSION \
+    CB_SDK_STRINGIFY(CB_SDK_VERSION_MAJOR) "." CB_SDK_STRINGIFY(CB_SDK_VERSION_MINOR) "." \
+    CB_SDK_STRINGIFY(CB_SDK_VERSION_PATCH)
 
 /* One public C ABI for applications on a PC and on a CamBold camera.
    Select CB_SDK_BACKEND=USB or LOCAL at CMake configure time. No application
@@ -89,6 +93,11 @@ extern "C"
         double size_metres; /* Black tag edge or full square edge. */
         double tag_spacing; /* AprilGrid only. */
         uint32_t charuco_layout; /* cb_charuco_layout. Choose explicitly for odd columns. */
+        /* Optional NUL-terminated name from the charuco_dictionaries array
+           returned by cb_get_calibration_status. Empty selects the board default. */
+        char charuco_dictionary[64];
+        /* Optional id from camera_models. Overrides camera_model when nonempty. */
+        char camera_model_id[64];
     } cb_camera_calibration_options;
     /* Same asynchronous START_CAMERA action. The legacy command defaults to
        Triple Sphere + AprilGrid. KB4 or ChArUco requires CB_CAP_KB4_CHARUCO. */
@@ -104,7 +113,8 @@ extern "C"
        (version 1); request_id matches this call. Opening calibration pauses
        ordinary bulk samples, not UVC. A task survives PC disconnection.
        START_CAMERA uses existing valid IMU noise in the shared YAML.
-       SOLVE for static IMU requires at least 7200 continuous stationary seconds.
+       Use minimum_s, minimum_frames and minimum_imu_samples from the status
+       to determine when SOLVE is available.
        LEAVE requires a finished/cancelled task and restores the camera rate. */
     int cb_calibration_command(cb_t *, enum cb_calibration_action, const cb_calibration_options *,
                                uint64_t request_id);
@@ -127,6 +137,7 @@ extern "C"
         uint32_t target_type; /* cb_calibration_target. Counts are AprilGrid tags,
                                   ChArUco squares or Chessboard inner corners. */
         uint32_t charuco_layout;
+        char charuco_dictionary[64]; /* Same names as cb_camera_calibration_options. */
     } cb_epipolar_options;
     /* Validates current board rectification using measured board corners.
        Chessboard requires CB_CAP_EPIPOLAR_CHESSBOARD and a full grid in both
@@ -162,13 +173,13 @@ extern "C"
     int cb_request_calibration_report(cb_t *, enum cb_calibration_report_kind,
                                       uint32_t revision, uint32_t offset, uint64_t request_id);
 
-    /* Native JPEG frames belong to the SDK. The callback receives the
-           original MJPEG payload; the data pointer is valid only until the callback
-           returns.  The SDK parses the SCAM APP1 marker before invoking the callback. */
+    /* By default one complete H.264 Annex B access unit, including SPS, PPS, CamBold SEI
+       and an IDR picture. No other frame is needed to decode it. The SDK owns
+       the buffer until the callback returns. Copy it for asynchronous use. */
     typedef struct cb_video_frame
     {
-        const uint8_t *jpeg;
-        size_t jpeg_size;
+        const uint8_t *h264;
+        size_t h264_size;
         uint64_t sequence;
         /* Board monotonic ns at the left image's optical exposure midpoint.
            Same source value as cb_disparity.timestamp_monotonic_ns.
@@ -181,6 +192,10 @@ extern "C"
            unavailable; see CB_VIDEO_EXPOSURE_*_VALID. Rebuild SDK clients when
            upgrading this header. */
         uint32_t exposure_us[2];
+        /* Only with CB_VIDEO_ALLOW_MJPEG. When jpeg is non-null, h264 is
+           null. The JPEG contains both eyes and CamBold APP1 metadata. */
+        const uint8_t *jpeg;
+        size_t jpeg_size;
     } cb_video_frame;
 
     enum cb_video_frame_flags
@@ -314,7 +329,7 @@ extern "C"
         uint64_t frame_id;
         /* Board CLOCK_MONOTONIC, nanoseconds, at the source left image's optical
            exposure midpoint. Identical to timestamp_monotonic_ns in the matching
-           UVC JPEG metadata; not inference completion or host arrival time.
+           UVC H.264 metadata; not inference completion or host arrival time.
            Rectification/cropping and depth reconstruction preserve this timestamp.
            frame_id is a disparity-stream ID, not the UVC sensor sequence. */
         uint64_t timestamp_monotonic_ns;
@@ -440,6 +455,7 @@ extern "C"
         double body_from_left[16], body_from_right[16];
     } cb_rectified_stereo;
     int cb_set_rectified_stereo(cb_t *, enum cb_rectified_format format, uint64_t request_id);
+
     /* Read the newest complete pair. after_id=0 accepts any frame. Reset it
        on reconnect or stream restart. Wait for a successful CB_EVENT_RESULT
        before reading after a format change. -EAGAIN: no newer pair. -ENOSPC: info
@@ -515,10 +531,20 @@ extern "C"
         uint32_t epoch;
         float position[3], quaternion_xyzw[4], velocity[3];
     } cb_slam_pose;
+    typedef void (*cb_slam_pose_callback)(const cb_slam_pose *pose, void *user);
+    /* Register one callback per handle. Subscribes automatically, including after
+       reconnect. Only new valid poses are delivered, serially on the SLAM worker.
+       Copy *pose before returning and keep the callback short. Do not call cb_close
+       from a callback. Pass NULL to unregister. Replacing or removing a callback
+       from an application thread waits for any previous invocation to finish.
+       A callback may unregister itself. This does not stop SLAM or clear the cache. */
+    int cb_slam_set_pose_callback(cb_t *, cb_slam_pose_callback callback, void *user);
     /* Latest valid pose, map frame / Hamilton XYZW. Updated at 200 Hz after
-       initialization (and map alignment in resume/localization). Non-consuming;
-       compare timestamp_monotonic_ns when polling. -EAGAIN before a valid pose
-       or while disconnected. */
+       initialization (and map alignment in resume/localization). With multi-client
+       board firmware, each LOCAL or USB handle subscribes independently on first
+       read. Pose reads do not acquire control or require cb_slam_subscribe().
+       Reads are non-consuming. Compare timestamp_monotonic_ns when polling.
+       Returns -EAGAIN before a valid pose or while disconnected. */
     int cb_slam_get_pose(cb_t *, cb_slam_pose *);
     /* JSON contains state, pose, descriptors and map_catalog. get_json does not
        consume updates. poll_json additionally returns images and incremental
@@ -535,8 +561,8 @@ extern "C"
     void cb_slam_free_json(char *);
     int cb_slam_clear_view(cb_t *);
 
-    /* The returned cb_t owns asynchronous control/debug workers. The control
-       worker delivers callbacks, so callbacks must return quickly. Payload
+    /* The returned cb_t owns asynchronous SDK workers. Callbacks on different
+       workers may overlap and must return quickly. Payload
        pointers are valid only until the callback returns; copy data if it must be
        retained. Opening starts discovery/reconnection and may succeed before the
        service/device is ready. cb_close joins all SDK workers. Call it from an
@@ -590,6 +616,11 @@ extern "C"
         uint64_t reserved[4];
     } cb_open_options;
 
+    enum cb_video_open_flags
+    {
+        /* Prefer H.264, and allow older USB cameras to supply MJPEG. */
+        CB_VIDEO_ALLOW_MJPEG = 1u
+    };
     typedef struct cb_video_open_options
     {
         uint32_t struct_size;
@@ -622,6 +653,9 @@ extern "C"
         char product_name[128];
         char board_name[64];
         uint32_t reserved[8];
+        /* Version of the last successful OTA package, empty if unavailable.
+           Independent of the SDK and control protocol versions. */
+        char ota_version[49];
     } cb_device_info;
 
     int cb_open(const cb_config *config, cb_t **out_host);

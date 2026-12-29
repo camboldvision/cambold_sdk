@@ -102,11 +102,21 @@ static double monotonic_seconds(void)
 #endif
 }
 
+static void on_pose(const cb_slam_pose *pose, void *user)
+{
+    /* The SLAM worker is the only writer. Print once per 200 received poses. */
+    unsigned *count = user;
+    if ((*count)++ % 200 == 0)
+        printf("Pose %llu ns, position (m): %.4f %.4f %.4f\n",
+               (unsigned long long)pose->timestamp_monotonic_ns,
+               pose->position[0], pose->position[1], pose->position[2]);
+}
+
 static void on_video(const cb_video_frame *frame, void *user)
 {
     (void)user;
-    printf("JPEG %ux%u: %zu bytes, timestamp: %llu ns, exposure L/R: %u/%u us\n", frame->width,
-           frame->height, frame->jpeg_size, (unsigned long long)frame->timestamp_monotonic_ns,
+    printf("H.264 %ux%u: %zu bytes, timestamp: %llu ns, exposure L/R: %u/%u us\n", frame->width,
+           frame->height, frame->h264_size, (unsigned long long)frame->timestamp_monotonic_ns,
            frame->exposure_us[0], frame->exposure_us[1]);
 }
 
@@ -119,6 +129,8 @@ int main(int argc, char **argv)
     const int video = argc > 3 && atoi(argv[3]);
     const int depth = argc > 4 && atoi(argv[4]);
     const int format = argc > 5 ? atoi(argv[5]) : CB_RECTIFIED_OFF;
+    const int poses = argc > 6 && atoi(argv[6]);
+    unsigned pose_count = 0;
     if (format != CB_RECTIFIED_OFF && format != CB_RECTIFIED_GRAY8 && format != CB_RECTIFIED_RGB24)
     {
         fprintf(stderr, "Rectified format must be 0 (off), 1 (GRAY8) or 3 (RGB24)\n");
@@ -132,6 +144,12 @@ int main(int argc, char **argv)
     config.callback = on_event;
     if (cb_open(&config, &camera))
         return 1;
+    if (poses && cb_slam_set_pose_callback(camera, on_pose, &pose_count))
+    {
+        fprintf(stderr, "Cannot register SLAM pose callback\n");
+        cb_close(camera);
+        return 1;
+    }
     signal(SIGINT, interrupt);
     signal(SIGTERM, interrupt);
     const time_t start = time(NULL);
@@ -251,6 +269,11 @@ int main(int argc, char **argv)
         struct timespec delay = {0, 20000000};
         nanosleep(&delay, NULL);
 #endif
+    }
+    if (poses)
+    {
+        cb_slam_set_pose_callback(camera, NULL, NULL);
+        printf("SLAM poses received: %u\n", pose_count);
     }
     free(eyes);
     if (format && cb_connected(camera))

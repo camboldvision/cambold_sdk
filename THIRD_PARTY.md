@@ -6,7 +6,7 @@ are built statically. Their source and notices remain in `third_party/`:
 | Dependency | Purpose | License |
 | --- | --- | --- |
 | libusb | USB control/debug transfer | LGPL-2.1-or-later; `third_party/libusb/COPYING` |
-| libuvc | Linux/macOS raw UVC MJPEG capture | BSD; `third_party/libuvc/LICENSE.txt` |
+| libuvc | Linux/macOS UVC H.264 capture | BSD; `third_party/libuvc/LICENSE.txt` |
 | nlohmann/json | Internal SLAM protocol and map metadata | MIT; `third_party/nlohmann_json/LICENSE.MIT` |
 
 The libusb and libuvc directories contain only the sources and headers used by

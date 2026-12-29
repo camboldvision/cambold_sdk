@@ -106,7 +106,7 @@ class SlamListener
         fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         unlink(path_.c_str());
         if (fd_ < 0 || bind(fd_, reinterpret_cast<const sockaddr *>(&a), sizeof(a)) ||
-            listen(fd_, 2))
+            listen(fd_, 8))
         {
             if (fd_ >= 0)
                 ::close(fd_);

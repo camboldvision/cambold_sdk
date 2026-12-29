@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 #include "transport.hpp"
+#include <atomic>
 #include <deque>
 #include <functional>
 #include <map>
@@ -20,7 +21,12 @@ struct CommandTask
 class Server
 {
   public:
-    explicit Server(std::function<void(const CommandTask &)> command);
+    // Independent sessions may share one controller. Handshakes, pose reads
+    // and catalog refreshes do not reserve it.
+    using Controller = std::atomic<const Server *>;
+    explicit Server(std::function<void(const CommandTask &)> command,
+                    Controller *controller = nullptr);
+    ~Server();
     void disconnect();
     void receive(const Frame &);
     void tick();
@@ -71,6 +77,9 @@ class Server
     void queue_json(std::uint16_t type, Json values, std::uint32_t request = 0);
     void queue_data(std::uint16_t stream, std::deque<Frame> frames);
     void flush_imu();
+    Controller *controller_;
+    bool acquire_control(std::uint32_t request);
+    void release_control();
     void clear_session();
     void reset_map_sync();
     void map_feedback(const Json &);

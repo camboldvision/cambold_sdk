@@ -23,6 +23,9 @@ extern "C"
 #define CB_CAP_EPIPOLAR_CHESSBOARD (1u << 13)
 #define CB_CAP_RECTIFIED_STEREO (1u << 14)
 #define CB_CAP_PASSTHROUGH (1u << 15)
+/* HELLO_RSP appends a NUL-terminated OTA version after board_name's NUL.
+   An empty string means the camera has no successful OTA receipt. */
+#define CB_CAP_OTA_VERSION (1u << 16)
 #define CB_PASSTHROUGH_BLOCK 4096u
 #define CB_RECTIFIED_HEADER_BYTES 328u
 #define CB_STEREO_CONFIG_V2_MAGIC 0x43464732u

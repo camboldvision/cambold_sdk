@@ -23,7 +23,7 @@ namespace
 {
 
 constexpr uint32_t kRgbPayloadCapacity = 4U * 1024U * 1024U;
-constexpr uint32_t kJpegPayloadCapacity = 4U * 1024U * 1024U;
+constexpr uint32_t kH264PayloadCapacity = 4U * 1024U * 1024U;
 constexpr uint32_t kImuPayloadCapacity = sizeof(camera_broker_imu_sample);
 
 int create_memfd(const char *name)
@@ -49,8 +49,8 @@ uint32_t ring_capacity(uint32_t id)
     case CAMERA_BROKER_RING_LEFT_RGB:
     case CAMERA_BROKER_RING_RIGHT_RGB:
         return kRgbPayloadCapacity;
-    case CAMERA_BROKER_RING_STEREO_JPEG:
-        return kJpegPayloadCapacity;
+    case CAMERA_BROKER_RING_STEREO_H264:
+        return kH264PayloadCapacity;
     case CAMERA_BROKER_RING_IMU:
         return kImuPayloadCapacity;
     default:
@@ -112,12 +112,12 @@ void CameraIpcRings::close_all()
     valid_ = false;
 }
 
-int CameraIpcRings::create_owner(uint32_t rgb_slot_count, uint32_t jpeg_slot_count,
+int CameraIpcRings::create_owner(uint32_t rgb_slot_count, uint32_t h264_slot_count,
                                  uint32_t imu_slot_count, FILE *log)
 {
     close_all();
     log_ = log;
-    if (rgb_slot_count < 2 || jpeg_slot_count < 2 || imu_slot_count < 8)
+    if (rgb_slot_count < 2 || h264_slot_count < 2 || imu_slot_count < 8)
         return -EINVAL;
 
     notify_fd_ = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -130,7 +130,7 @@ int CameraIpcRings::create_owner(uint32_t rgb_slot_count, uint32_t jpeg_slot_cou
     for (uint32_t id = 0; id < CAMERA_BROKER_RING_COUNT; ++id)
     {
         const uint32_t count = id == CAMERA_BROKER_RING_IMU           ? imu_slot_count
-                               : id == CAMERA_BROKER_RING_STEREO_JPEG ? jpeg_slot_count
+                               : id == CAMERA_BROKER_RING_STEREO_H264 ? h264_slot_count
                                                                       : rgb_slot_count;
         const uint32_t capacity = ring_capacity(id);
         if (capacity == 0 || capacity > UINT32_MAX - sizeof(camera_broker_ring_slot))
@@ -344,7 +344,7 @@ uint32_t CameraIpcRings::consumer_stream_mask() const
     return __atomic_load_n(&rings_[0]->header->consumer_stream_mask, __ATOMIC_ACQUIRE);
 }
 
-void CameraIpcRings::release_image_payloads()
+void CameraIpcRings::release_image_payloads(uint32_t ring_id)
 {
     if (!valid_ || !writer_)
         return;
@@ -353,8 +353,10 @@ void CameraIpcRings::release_image_payloads()
         return;
     const size_t page = static_cast<size_t>(page_size);
     for (uint32_t id : {CAMERA_BROKER_RING_LEFT_RGB, CAMERA_BROKER_RING_RIGHT_RGB,
-                        CAMERA_BROKER_RING_STEREO_JPEG})
+                        CAMERA_BROKER_RING_STEREO_H264})
     {
+        if (ring_id != CAMERA_BROKER_RING_COUNT && ring_id != id)
+            continue;
         Ring *ring = rings_[id];
         if (!ring || !ring->header)
             continue;
@@ -380,9 +382,11 @@ void CameraIpcRings::release_image_payloads()
 static bool publish_record(CameraIpcRings::Ring *ring, int notify_fd, const void *payload,
                            size_t payload_size, uint32_t width, uint32_t height, uint32_t stride,
                            uint32_t format, uint32_t flags, uint64_t timestamp_ns,
-                           uint64_t *sequence_out)
+                           uint64_t *sequence_out, const uint8_t *prefix = nullptr,
+                           size_t prefix_bytes = 0)
 {
-    if (!ring || !ring->header || !payload || payload_size > ring->payload_capacity)
+    if (!ring || !ring->header || !payload || payload_size > ring->payload_capacity ||
+        (prefix_bytes && !prefix) || prefix_bytes > ring->payload_capacity - payload_size)
         return false;
     // There is one capture producer. Publish the ring sequence only after the
     // payload and slot metadata have been committed, otherwise a reader can
@@ -398,9 +402,11 @@ static bool publish_record(CameraIpcRings::Ring *ring, int notify_fd, const void
     // it before touching either pixels or metadata, so that reader must retry.
     // The acquire part also keeps the following writes after invalidation.
     __atomic_exchange_n(&slot->sequence, 0ULL, __ATOMIC_ACQ_REL);
-    std::memcpy(dst, payload, payload_size);
+    if (prefix_bytes)
+        std::memcpy(dst, prefix, prefix_bytes);
+    std::memcpy(dst + prefix_bytes, payload, payload_size);
     slot->timestamp_monotonic_ns = timestamp_ns;
-    slot->payload_size = static_cast<uint32_t>(payload_size);
+    slot->payload_size = static_cast<uint32_t>(prefix_bytes + payload_size);
     slot->width = width;
     slot->height = height;
     slot->stride = stride;
@@ -442,13 +448,15 @@ bool CameraIpcRings::publish_preview(int camera_index, const uint8_t *data, size
         nullptr);
 }
 
-bool CameraIpcRings::publish_jpeg(const uint8_t *data, size_t bytes, uint32_t width,
-                                  uint32_t height, uint64_t timestamp_ns, uint64_t *sequence_out)
+bool CameraIpcRings::publish_h264(const uint8_t *data, size_t bytes, uint32_t width,
+                                  uint32_t height, uint64_t timestamp_ns, uint64_t *sequence_out,
+                                  const uint8_t *prefix, size_t prefix_bytes)
 {
     if (!writer_)
         return false;
-    return publish_record(rings_[CAMERA_BROKER_RING_STEREO_JPEG], notify_fd_, data, bytes, width,
-                          height, 0, CAMERA_BROKER_FORMAT_MJPEG, 0, timestamp_ns, sequence_out);
+    return publish_record(rings_[CAMERA_BROKER_RING_STEREO_H264], notify_fd_, data, bytes, width,
+                          height, 0, CAMERA_BROKER_FORMAT_H264, 0, timestamp_ns, sequence_out,
+                          prefix, prefix_bytes);
 }
 
 bool CameraIpcRings::publish_imu(const camera_broker_imu_sample &sample, uint64_t *sequence_out)
@@ -519,6 +527,13 @@ static bool read_ring_metadata(const CameraIpcRings::Ring *ring, uint64_t sequen
         return false;
     *record = snapshot;
     return true;
+}
+
+uint64_t CameraIpcRings::latest_sequence(uint32_t ring_id) const
+{
+    if (!valid_ || !valid_ring_id(ring_id) || !rings_[ring_id])
+        return 0;
+    return __atomic_load_n(&rings_[ring_id]->header->write_sequence, __ATOMIC_ACQUIRE);
 }
 
 bool CameraIpcRings::read_latest(uint32_t ring_id, uint64_t *cursor, void *payload,

@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #pragma once
 #include "svio/protocol.hpp"
+#include <condition_variable>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <thread>
 
 namespace cambold::detail
 {
 class Scene
 {
   public:
+    using PoseObserver = std::function<void(const svio::Pose &, std::uint64_t)>;
+    void set_pose_observer(PoseObserver);
+    bool latest_pose(svio::Pose &, std::uint64_t &timestamp) const;
     void accept(const svio::Frame &);
     svio::Json poll();
     svio::Json snapshot() const;
@@ -84,11 +90,16 @@ class Scene
     void refresh_overlay(unsigned camera);
     void catalog_page(const svio::Json &page);
     mutable std::mutex mutex_;
+    svio::Pose pose_;
+    PoseObserver pose_observer_;
+    std::thread::id pose_thread_;
+    std::condition_variable pose_finished_;
+    std::uint64_t pose_completions_ = 0;
     std::uint64_t session_ = 0, run_ = 0, generation_ = 0, last_pose_time_ = 0;
     std::uint32_t epoch_ = 0;
     bool unknown_epoch_ = false;
     svio::Json state_ = {{"connection", "DISCONNECTED"}, {"state", "IDLE"}},
-               descriptors_ = svio::Json::object(), pose_ = nullptr;
+               descriptors_ = svio::Json::object();
     svio::Json images_ = svio::Json::object(), logs_ = svio::Json::array(),
                imu_ = svio::Json::array();
     std::deque<std::uint64_t> pose_receipts_, image_receipts_;

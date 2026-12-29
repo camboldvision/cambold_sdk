@@ -52,15 +52,9 @@ extern "C"
     int camera_client_read_latest_image(camera_client_t *client, int camera_index,
                                         struct camera_client_frame *frame);
 
-    /* The UVC JPEG carries the same timestamp in its SCAM APP1 marker;
+    /* The UVC H264 carries the same timestamp in its CamBold SEI;
      * the shared-memory SDK path also exposes it directly in this frame record. */
-    int camera_client_read_latest_jpeg(camera_client_t *client, struct camera_client_frame *frame);
-
-    /* Parse the SCAM APP1 marker written by stereo_imu_capture.  All output
-     * pointers are optional; returns 0 for a valid marker or -ENOENT otherwise. */
-    int camera_client_jpeg_get_timestamp(const uint8_t *jpeg, size_t bytes, uint64_t *sequence,
-                                         uint64_t *timestamp_monotonic_ns, uint32_t *width,
-                                         uint32_t *height);
+    int camera_client_read_latest_h264(camera_client_t *client, struct camera_client_frame *frame);
 
     /* IMU uses read-next semantics. If the client falls behind the ring it
      * resynchronizes to the oldest sample still present. */

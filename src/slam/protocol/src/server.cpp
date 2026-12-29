@@ -61,8 +61,8 @@ Frame dequeue_control(std::deque<Frame> &queue)
     return frame;
 }
 } // namespace
-Server::Server(std::function<void(const CommandTask &)> callback)
-    : command_(std::move(callback)), boot_(boot_identity())
+Server::Server(std::function<void(const CommandTask &)> callback, Controller *controller)
+    : controller_(controller), command_(std::move(callback)), boot_(boot_identity())
 {
     descriptors_["device"] = {
         {"product", "CamBold SLAM"}, {"serial", "cambold-slam"}, {"software", "CamBold SLAM 0.1"}};
@@ -85,8 +85,27 @@ Server::Server(std::function<void(const CommandTask &)> callback)
                                                    : 0}});
     descriptors_["streams"] = std::move(streams);
 }
+Server::~Server()
+{
+    release_control();
+}
+void Server::release_control()
+{
+    const Server *expected = this;
+    if (controller_)
+        controller_->compare_exchange_strong(expected, nullptr);
+}
+bool Server::acquire_control(std::uint32_t request)
+{
+    const Server *expected = nullptr;
+    if (!controller_ || controller_->compare_exchange_strong(expected, this) || expected == this)
+        return true;
+    queue_json(Error, {{"code", "BUSY"}, {"message", "Another client controls SLAM"}}, request);
+    return false;
+}
 void Server::clear_session()
 {
+    release_control();
     session_ = 0;
     nonce_.clear();
     control_.clear();
@@ -253,8 +272,10 @@ void Server::complete(std::uint64_t id, bool success, const std::string &message
                          {"message", message}};
             op.result.update(values);
             op.result["command"] = op.task.name;
-            if (session_)
-                queue_json(OperationEvent, op.result, op.session == session_ ? op.request : 0);
+            // A slot can already belong to a different node when an asynchronous
+            // operation finishes. Keep the result for explicit Operation queries.
+            if (session_ && op.session == session_)
+                queue_json(OperationEvent, op.result, op.request);
             return;
         }
 }
@@ -317,6 +338,8 @@ void Server::receive(const Frame &f)
                                  {"pose", "imu_calibrated", "map_keyframes", "keyframe_poses",
                                   "features_left", "image_rectified_left", "dense_map",
                                   "incremental_map_v1", "map_pose_batch_v1", "map_snapshot_v2", "map_layers_v1", "time_sync", "map_management", "runtime_processing", "runtime_elevator", "runtime_map_mode", "runtime_map_save", "start_fast_orb"}}};
+                if (controller_)
+                    hello_reply_["capabilities"].push_back("multi_client_pose");
             }
             auto result = hello_reply_;
             result.update(status_locked());
@@ -423,6 +446,11 @@ void Server::receive(const Frame &f)
                 if (id == 2)
                     accepted.back()["batch_max_ms"] = sub.batch_ms;
             }
+            // The SDK always requests stream 3 on connect. Only explicit
+            // image / map-layer requests require the controller.
+            if ((replacement[7].enabled || replacement[9].enabled) &&
+                !acquire_control(f.request_id))
+                return;
             const bool map_subscription_changed =
                 replacement[3].enabled != subscriptions_[3].enabled ||
                 replacement[9].enabled != subscriptions_[9].enabled;
@@ -480,6 +508,8 @@ void Server::receive(const Frame &f)
                            f.request_id);
                 break;
             }
+            if (name != "MAP_LIST" && !acquire_control(f.request_id))
+                break;
             Op op;
             op.task = {name, token, random_id(), signature["args"]};
             op.signature = signature;
